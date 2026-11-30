@@ -13,16 +13,16 @@
   },
   "dependencies": {
     "jose": "^6.2.18",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "^1.9.1",
-    "@cloudflare/workers-types": "^5.20261123.1",
+    "@cloudflare/vitest-plugin": "^1.10.0",
+    "@cloudflare/workers-types": "^5.20261129.1",
     "@msw/cloudflare": "^0.2.0",
-    "@types/node": "^26.0.0",
-    "msw": "^3.0.0",
-    "vite-plus": "^1.7.0",
-    "vitest": "^5.1.1",
-    "wrangler": "^4.167.0"
+    "@types/node": "^26.6.11",
+    "msw": "^3.0.8",
+    "vite-plus": "^1.8.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.169.0"
   }
 }
