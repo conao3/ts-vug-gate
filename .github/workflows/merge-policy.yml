@@ -11,7 +11,7 @@ permissions:
   contents: read
 env:
   CANDIDATE: ${{ inputs.candidate }}
-  VUG: github:conao3/rust-vug/f6aeff524bbfadf472210c6f85897d937d18f01e
+  VUG: github:conao3/rust-vug/0c3524e99f53b18cd8a80e719655a3ecdcc90c46
 jobs:
   inspect:
     runs-on: ubuntu-26.04
@@ -19,6 +19,7 @@ jobs:
     outputs:
       changed: ${{ steps.inspect.outputs.changed }}
       targets: ${{ steps.inspect.outputs.targets }}
+      repeat: ${{ steps.inspect.outputs.repeat }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -30,7 +31,10 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: inspection
-          path: ${{ runner.temp }}/inspection.json
+          path: |
+            ${{ runner.temp }}/inspection.json
+            ${{ runner.temp }}/plan.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7.0.2
         if: steps.inspect.outputs.targets != '[]'
         with:
@@ -76,7 +80,7 @@ jobs:
           path: ${{ runner.temp }}/verified-inputs
       - id: build
         env:
-          PACKAGES: ${{ needs.inspect.outputs.changed }}
+          PACKAGES: ${{ needs.inspect.outputs.repeat }}
         run: python3 scripts/inspect.py build
   decide:
     name: Decide merge policy
@@ -86,6 +90,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       decision: ${{ steps.decide.outputs.decision }}
+      review: ${{ steps.decide.outputs.review }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -98,8 +103,6 @@ jobs:
           path: ${{ runner.temp }}
       - id: decide
         env:
-          TARGETS: ${{ needs.inspect.outputs.targets }}
-          CHANGED: ${{ needs.inspect.outputs.changed }}
           PRIMARY: ${{ needs.primary.result == 'success' && needs.primary.outputs.ids || '{}' }}
           REPEAT: ${{ needs.repeat.result == 'success' && needs.repeat.outputs.ids || '{}' }}
         run: python3 scripts/inspect.py report
@@ -114,6 +117,7 @@ jobs:
       - env:
           RESULT_URL: ${{ secrets.VUG_RESULT_URL }}
           DECISION: ${{ needs.decide.result == 'success' && needs.decide.outputs.decision || '"incomplete"' }}
+          REVIEW: ${{ needs.decide.result == 'success' && needs.decide.outputs.review || '""' }}
         run: |
           set -euo pipefail
           token=$(curl --fail --silent --show-error \
@@ -121,7 +125,9 @@ jobs:
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=vug-gate-result" | jq -er .value)
           printf '::add-mask::%s\n' "$token"
           jq -cn --argjson candidate "$CANDIDATE" --argjson decision "$DECISION" \
-            '{candidate: $candidate, decision: $decision}' |
+            --argjson review "$REVIEW" \
+            '{candidate: $candidate, decision: $decision}
+              + if $review == "" then {} else {review: $review} end' |
             curl --fail --silent --show-error --retry 4 \
               --header "Authorization: Bearer $token" \
               --header 'Content-Type: application/json' --data-binary @- "$RESULT_URL"

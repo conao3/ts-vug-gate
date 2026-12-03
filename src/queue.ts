@@ -28,6 +28,7 @@ const activeSchema = z.object({
   poll: z.number(),
   cancelled: z.boolean().optional(),
   result: decisionSchema.optional(),
+  review: z.string().optional(),
 })
 const entrySchema = z.object({
   target: targetSchema,
@@ -47,6 +48,7 @@ const entrySchema = z.object({
   superseded: z.object({ head: oid, checkId: id }).optional(),
   staleVerified: z.object({ head: oid, checkId: id }).optional(),
   outcome: decisionSchema.optional(),
+  review: z.string().optional(),
   managementShaMismatch: z.boolean().optional(),
   mergePending: z.boolean().optional(),
   approvalPoll: z.number().optional(),
@@ -114,6 +116,7 @@ function checkNotice(entry: Entry, approved = false) {
             ? "A repository administrator approved the inspected candidate."
             : "The candidate requires maintainer approval.",
         }[entry.outcome ?? "incomplete"],
+        text: entry.review,
       } as const
     default:
       throw new Error("Invalid queue phase")
@@ -323,7 +326,10 @@ export class MergeQueue extends DurableObject<Env> {
     }
     await this.wake(TICK)
     this.ctx.storage.transactionSync(() => {
-      this.save({ ...entry, active: { ...active, run, result: report.decision, poll: 0 } })
+      this.save({
+        ...entry,
+        active: { ...active, run, result: report.decision, review: report.review, poll: 0 },
+      })
     })
     return new Response(null, { status: 204 })
   }
@@ -505,6 +511,7 @@ export class MergeQueue extends DurableObject<Env> {
       phase: entry.candidate ? "done" : "inactive",
       active: undefined,
       outcome,
+      review: outcome ? entry.active?.review : undefined,
       managementShaMismatch,
       dirty: entry.dirty || entry.candidate !== null,
     })

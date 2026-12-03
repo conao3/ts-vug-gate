@@ -51,7 +51,7 @@ const checkBody = z.object({
   external_id: z.string(),
   status: z.string(),
   conclusion: z.string().optional(),
-  output: z.object({ summary: z.string() }),
+  output: z.object({ summary: z.string(), text: z.string().optional() }),
 })
 let reads = 0
 const signing = await generateKeyPair("RS256", { extractable: true })
@@ -193,6 +193,7 @@ async function result(
   run: number,
   workflowSha = config.MANAGEMENT_SHA,
   decision: Decision = "auto_merge",
+  review?: string,
 ) {
   const token = await new SignJWT({
     repository: config.MANAGEMENT_REPO,
@@ -213,16 +214,18 @@ async function result(
     .sign(signing.privateKey)
   return worker.fetch("https://example.test/result", {
     method: "POST",
-    body: JSON.stringify({ candidate, decision }),
+    body: JSON.stringify({ candidate, decision, ...(review ? { review } : {}) }),
     headers: { authorization: `Bearer ${token}` },
   })
 }
 
-async function completeLatestJob(decision: Decision) {
+async function completeLatestJob(decision: Decision, review?: string) {
   const runNumber = jobs.length
   const job = jobs[runNumber - 1]
   if (!job) throw new Error("Missing dispatched job")
-  expect((await result(job.candidate, runNumber, config.MANAGEMENT_SHA, decision)).status).toBe(204)
+  expect(
+    (await result(job.candidate, runNumber, config.MANAGEMENT_SHA, decision, review)).status,
+  ).toBe(204)
   job.status = "completed"
   job.conclusion = "success"
   return job
@@ -499,7 +502,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     external_id: string
     status: string
     conclusion?: string
-    output: { summary: string }
+    output: { summary: string; text?: string }
   }[] = []
   const mergedPrs: { pr: number; sha: string }[] = []
   const updatedBranches: { pr: number; expected_head_sha: string }[] = []
@@ -809,9 +812,14 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   })
   expect((await event(11, true, 100)).status).toBe(202)
   await alarms(6)
-  await completeLatestJob("requires_approval")
+  const review = "### Evaluated record changes\n\n| `source.url` | `-` | `https://example.test/a` |"
+  await completeLatestJob("requires_approval", review)
   await alarms(6)
   expect(mergedPrs).toHaveLength(1)
+  expect(latestCheck("vug/merge-policy", pr11Head)).toMatchObject({
+    conclusion: "failure",
+    output: { summary: "The candidate requires maintainer approval.", text: review },
+  })
   expect(
     strictChecks.some(
       (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr11Head,

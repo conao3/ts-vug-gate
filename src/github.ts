@@ -28,7 +28,12 @@ const runSchema = z.object({
   display_title: z.string(),
 })
 export type Run = z.infer<typeof runSchema>
-type Notice = { summary: string; status: "queued" | "in_progress" | "completed"; success?: boolean }
+type Notice = {
+  summary: string
+  status: "queued" | "in_progress" | "completed"
+  success?: boolean
+  text?: string
+}
 
 export class GithubError extends Error {
   constructor(
@@ -460,7 +465,11 @@ export class GitHub {
       ...(notice.status === "completed"
         ? { conclusion: notice.success ? "success" : "failure" }
         : {}),
-      output: { title: checkName, summary: notice.summary },
+      output: {
+        title: checkName,
+        summary: notice.summary,
+        ...(notice.text ? { text: notice.text } : {}),
+      },
     }
     if (knownId === undefined || notice.status !== "completed") {
       const runs = z

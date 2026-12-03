@@ -31,7 +31,11 @@ export type Dispatch = z.infer<typeof dispatchSchema>
 export const decisionSchema = z.enum(["auto_merge", "reject", "requires_approval", "incomplete"])
 export type Decision = z.infer<typeof decisionSchema>
 
-export const reportSchema = z.strictObject({ candidate: dispatchSchema, decision: decisionSchema })
+export const reportSchema = z.strictObject({
+  candidate: dispatchSchema,
+  decision: decisionSchema,
+  review: z.string().max(65_000).optional(),
+})
 export type Report = z.infer<typeof reportSchema>
 
 export type Env = {
