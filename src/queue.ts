@@ -1,6 +1,13 @@
 import { DurableObject } from "cloudflare:workers"
 import * as z from "zod"
-import { GitHub, GithubError, MergeMismatchError, workflow } from "./github.ts"
+import {
+  GitHub,
+  GithubError,
+  MergeMismatchError,
+  UnverifiedMergeError,
+  verifiedMergeTreeCheck,
+  workflow,
+} from "./github.ts"
 import {
   candidateSchema,
   decisionSchema,
@@ -38,11 +45,20 @@ const entrySchema = z.object({
   checkId: id.optional(),
   verifiedCheckId: id.optional(),
   superseded: z.object({ head: oid, checkId: id }).optional(),
+  staleVerified: z.object({ head: oid, checkId: id }).optional(),
   outcome: decisionSchema.optional(),
   managementShaMismatch: z.boolean().optional(),
   mergePending: z.boolean().optional(),
   approvalPoll: z.number().optional(),
 })
+const attemptSchema = z.object({
+  target: targetSchema,
+  candidate: candidateSchema,
+  started: z.number(),
+  sha: oid.optional(),
+  failures: z.number(),
+})
+type Attempt = z.infer<typeof attemptSchema>
 type Active = z.infer<typeof activeSchema>
 type Entry = z.infer<typeof entrySchema>
 type Snapshot = Awaited<ReturnType<GitHub["snapshot"]>>
@@ -51,6 +67,17 @@ const completionSchema = z.object({ run: id, report: reportSchema })
 const TICK = 1_000
 const POLL = 60_000
 const APPROVAL_POLL = 5 * POLL
+const ATTEMPT_RETRY = 10 * TICK
+const ATTEMPT_SETTLE = 2 * POLL
+const ATTEMPT_FAILURES = 5
+const haltedNotice = {
+  status: "completed",
+  success: false,
+  summary:
+    "Merging is halted: a merge result differed from the inspected candidate or could not be verified.",
+} as const
+const staleVerifiedSummary =
+  "The verified merge tree no longer matches the current base or head; merging requires a new verification."
 
 function checkNotice(entry: Entry, approved = false) {
   switch (entry.phase) {
@@ -120,6 +147,33 @@ export class MergeQueue extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     )
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS merge_attempts (repo INTEGER, pr INTEGER, attempt TEXT NOT NULL, PRIMARY KEY (repo, pr))",
+    )
+  }
+
+  private mergeAttempt() {
+    const row = this.ctx.storage.sql
+      .exec<{ attempt: string }>("SELECT attempt FROM merge_attempts ORDER BY repo, pr LIMIT 1")
+      .toArray()[0]
+    return row ? attemptSchema.parse(JSON.parse(row.attempt)) : undefined
+  }
+
+  private saveAttempt(attempt: Attempt) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO merge_attempts (repo, pr, attempt) VALUES (?, ?, ?) ON CONFLICT (repo, pr) DO UPDATE SET attempt = excluded.attempt",
+      attempt.target.repo_id,
+      attempt.candidate.pr,
+      JSON.stringify(attempt),
+    )
+  }
+
+  private clearAttempt(attempt: Attempt) {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM merge_attempts WHERE repo = ? AND pr = ?",
+      attempt.target.repo_id,
+      attempt.candidate.pr,
+    )
   }
 
   private isMergeHalted() {
@@ -130,11 +184,17 @@ export class MergeQueue extends DurableObject<Env> {
     )
   }
 
-  private haltMerges(detail: { repo: string; pr: number; sha: string; reason: string }) {
-    this.ctx.storage.sql.exec(
-      "INSERT INTO state (key, value) VALUES ('merge_halted', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-      JSON.stringify({ ...detail, at: Date.now() }),
-    )
+  private haltMerges(detail: { repo: string; pr: number; sha?: string; reason: string }) {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO state (key, value) VALUES ('merge_halted', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        JSON.stringify({ ...detail, at: Date.now() }),
+      )
+      this.ctx.storage.sql.exec(
+        "UPDATE queue SET entry = json_set(entry, '$.dirty', json('true'), '$.mergePending', json('false'))",
+      )
+    })
+    console.log(JSON.stringify({ event: "merge_halted", ...detail }))
   }
 
   private runSerial<T>(action: () => Promise<T>) {
@@ -190,6 +250,10 @@ export class MergeQueue extends DurableObject<Env> {
           prior.outcome === "requires_approval")
           ? { head: prior.head, checkId: prior.checkId }
           : prior?.superseded
+      const staleVerified =
+        prior?.verifiedCheckId && (!next.merged || this.isMergeHalted())
+          ? { head: prior.head, checkId: prior.verifiedCheckId }
+          : prior?.staleVerified
       const phase = prior?.active
         ? "running"
         : !next.candidate
@@ -213,6 +277,7 @@ export class MergeQueue extends DurableObject<Env> {
         active: prior?.active ? { ...prior.active, poll: 0 } : undefined,
         checkId: changedHead ? undefined : prior?.checkId,
         superseded,
+        staleVerified,
       })
     })
   }
@@ -416,6 +481,9 @@ export class MergeQueue extends DurableObject<Env> {
         outcome: undefined,
         managementShaMismatch: undefined,
         verifiedCheckId: undefined,
+        staleVerified: entry.verifiedCheckId
+          ? { head: entry.head, checkId: entry.verifiedCheckId }
+          : entry.staleVerified,
         mergePending: false,
         dirty: true,
       })
@@ -442,7 +510,73 @@ export class MergeQueue extends DurableObject<Env> {
     })
   }
 
+  private async resolveAttempt(attempt: Attempt) {
+    const target = this.github.mergeTarget(attempt.target)
+    const detail = { repo: attempt.target.repo, pr: attempt.candidate.pr }
+    if (!target) {
+      this.haltMerges({ ...detail, reason: "The merge target changed during a merge attempt." })
+      this.clearAttempt(attempt)
+      return TICK
+    }
+    let current = attempt
+    try {
+      let sha = attempt.sha
+      if (!sha) {
+        const state = await this.github.mergeState(target, attempt.candidate.pr)
+        if (!state.merged) {
+          if (state.open && Date.now() - attempt.started < ATTEMPT_SETTLE) return ATTEMPT_RETRY
+          this.clearAttempt(attempt)
+          this.markDirty(attempt)
+          return TICK
+        }
+        sha = state.sha
+        current = { ...attempt, sha }
+        this.saveAttempt(current)
+      }
+      await this.github.verifyMergedCommit(target, attempt.candidate, sha)
+      console.log(JSON.stringify({ event: "merge_verified", ...detail, sha }))
+      this.clearAttempt(attempt)
+      this.markDirty(attempt)
+      return TICK
+    } catch (error) {
+      if (error instanceof MergeMismatchError || error instanceof UnverifiedMergeError) {
+        this.haltMerges({
+          ...detail,
+          sha: error instanceof MergeMismatchError ? error.sha : current.sha,
+          reason: error.message,
+        })
+        this.clearAttempt(attempt)
+        return TICK
+      }
+      const failures = current.failures + 1
+      if (failures >= ATTEMPT_FAILURES) {
+        this.haltMerges({
+          ...detail,
+          sha: current.sha,
+          reason: `The merge result could not be read after ${failures} attempts: ${String(error)}`,
+        })
+        this.clearAttempt(attempt)
+        return TICK
+      }
+      console.log(
+        JSON.stringify({ event: "merge_unresolved", ...detail, failures, error: String(error) }),
+      )
+      this.saveAttempt({ ...current, failures })
+      return ATTEMPT_RETRY
+    }
+  }
+
+  private markDirty(attempt: Attempt) {
+    this.ctx.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(entry, '$.dirty', json('true'), '$.mergePending', json('false')) WHERE repo = ? AND pr = ?",
+      attempt.target.repo_id,
+      attempt.candidate.pr,
+    )
+  }
+
   private async tick() {
+    const attempt = this.mergeAttempt()
+    if (attempt) return this.resolveAttempt(attempt)
     const refresh = this.ctx.storage.sql
       .exec<{ repo: number; pr: number }>(
         "SELECT repo, pr FROM queue WHERE refresh = 1 ORDER BY repo, pr LIMIT 1",
@@ -474,6 +608,21 @@ export class MergeQueue extends DurableObject<Env> {
       this.save({ ...old, superseded: undefined })
       return TICK
     }
+    const stale = entries.find((entry) => entry.staleVerified)
+    if (stale?.staleVerified) {
+      await this.github.check(
+        stale.target,
+        stale.pr,
+        stale.staleVerified.head,
+        this.isMergeHalted()
+          ? haltedNotice
+          : { status: "completed", summary: staleVerifiedSummary },
+        stale.staleVerified.checkId,
+        verifiedMergeTreeCheck,
+      )
+      this.save({ ...stale, staleVerified: undefined })
+      return TICK
+    }
     const notice = entries.find((entry) => entry.dirty)
     if (notice) {
       const target = this.github.mergeTarget(notice.target)
@@ -499,24 +648,31 @@ export class MergeQueue extends DurableObject<Env> {
         candidate &&
         (await this.github.approved(target, candidate, notice.author)),
       )
+      const halted = this.isMergeHalted()
       const checkId = await this.github.check(
         notice.target,
         notice.pr,
         notice.head,
-        checkNotice(notice, approved),
+        halted && notice.phase === "done" ? haltedNotice : checkNotice(notice, approved),
         notice.checkId,
       )
       const readyToMerge = Boolean(
-        target &&
-        eligible &&
-        mergeBranchMatches &&
-        (!needsApproval || approved) &&
-        !this.isMergeHalted(),
+        target && eligible && mergeBranchMatches && (!needsApproval || approved) && !halted,
       )
       const verifiedCheckId =
         readyToMerge && candidate
           ? await this.github.verifyMergeTree(notice.target, candidate, latest?.mergeCommit ?? null)
           : null
+      if (verifiedCheckId === null && notice.verifiedCheckId) {
+        await this.github.check(
+          notice.target,
+          notice.pr,
+          notice.head,
+          halted ? haltedNotice : { status: "completed", summary: staleVerifiedSummary },
+          notice.verifiedCheckId,
+          verifiedMergeTreeCheck,
+        )
+      }
       console.log(
         JSON.stringify({
           event: "notice",
@@ -530,7 +686,7 @@ export class MergeQueue extends DurableObject<Env> {
           mergeBranchMatches,
           mergeCommit: latest?.mergeCommit ?? null,
           approved,
-          halted: this.isMergeHalted(),
+          halted,
           readyToMerge,
           verifiedCheckId,
         }),
@@ -571,31 +727,46 @@ export class MergeQueue extends DurableObject<Env> {
           pending.outcome === "requires_approval" &&
           !(await this.github.approved(target, pending.candidate, pending.author))
         ) {
-          this.save({ ...pending, dirty: true, mergePending: false, verifiedCheckId: undefined })
+          this.save({ ...pending, dirty: true, mergePending: false })
           return TICK
         }
+        const ready = await this.github.readyToMerge(
+          pending.target,
+          target,
+          pending.candidate,
+          pending.checkId,
+          pending.verifiedCheckId,
+        )
         let merged = false
-        try {
-          merged = await this.github.squash(
-            pending.target,
-            target,
-            pending.candidate,
-            pending.checkId,
-            pending.verifiedCheckId,
-          )
-        } catch (error) {
-          if (error instanceof MergeMismatchError) {
-            this.haltMerges({
-              repo: pending.target.repo,
-              pr: pending.pr,
-              sha: error.sha,
-              reason: error.message,
-            })
-            this.save({ ...pending, mergePending: false })
-            return TICK
+        if (ready) {
+          const record = {
+            target: pending.target,
+            candidate: pending.candidate,
+            started: Date.now(),
+            failures: 0,
           }
-          if (!(error instanceof GithubError) || ![405, 409, 422].includes(error.status))
-            throw error
+          this.saveAttempt(record)
+          await this.ctx.storage.sync()
+          try {
+            const sha = await this.github.mergeCandidate(target, pending.candidate)
+            this.saveAttempt({ ...record, sha })
+            merged = true
+          } catch (error) {
+            if (error instanceof GithubError && [405, 409, 422].includes(error.status)) {
+              this.clearAttempt(record)
+            } else {
+              console.log(
+                JSON.stringify({
+                  event: "merge_unconfirmed",
+                  repo: pending.target.repo,
+                  pr: pending.pr,
+                  error: String(error),
+                }),
+              )
+              this.save({ ...pending, mergePending: false })
+              return TICK
+            }
+          }
         }
         console.log(
           JSON.stringify({ event: "merge", repo: pending.target.repo, pr: pending.pr, merged }),
@@ -604,7 +775,6 @@ export class MergeQueue extends DurableObject<Env> {
           this.save({
             ...pending,
             mergePending: false,
-            verifiedCheckId: undefined,
             approvalPoll: Date.now() + APPROVAL_POLL,
           })
           return TICK
