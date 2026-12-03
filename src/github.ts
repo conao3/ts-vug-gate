@@ -14,7 +14,6 @@ const pullSchema = z.object({
   state: z.enum(["open", "closed"]),
   draft: z.boolean(),
   merged: z.boolean(),
-  merge_commit_sha: oid.nullable().optional(),
   base: z.object({ ref: z.string(), repo: z.object({ id }) }),
   head: z.object({ sha: oid, repo: z.object({ id }).nullable().optional() }),
 })
@@ -128,7 +127,7 @@ export class GitHub {
       head: head_sha,
       branch: pull.base.ref,
       merged: pull.merged,
-      mergeCommit: pull.merge_commit_sha ?? null,
+      mergeCommit: null as string | null,
       sameRepo: pull.head.repo ? pull.head.repo.id === repository.id : false,
     }
     const policy_digest = digest.parse(this.env.POLICY_DIGEST)
@@ -136,13 +135,14 @@ export class GitHub {
       return { ...state, synced: false, candidate: null }
     }
     const ref = repository.default_branch.split("/").map(encodeURIComponent).join("/")
-    const [base, head] = await Promise.all([
+    const [base, head, mergeCommit] = await Promise.all([
       this.request(`${root}/git/ref/heads/${ref}`, token).then((value) =>
         z.object({ object: z.object({ sha: oid }) }).parse(value),
       ),
       this.request(`${root}/git/commits/${head_sha}`, token).then((value) =>
         z.object({ sha: oid, tree: z.object({ sha: oid }) }).parse(value),
       ),
+      this.testMergeCommit(token, root, pr),
     ])
     if (head.sha !== head_sha) throw new Error("GitHub commit identity mismatch")
     const comparison = z
@@ -159,7 +159,18 @@ export class GitHub {
       tree_oid: head.tree.sha,
       policy_digest,
     }
-    return { ...state, synced: comparison.status === "ahead", candidate }
+    return { ...state, mergeCommit, synced: comparison.status === "ahead", candidate }
+  }
+
+  private async testMergeCommit(token: string, root: string, pr: number) {
+    try {
+      return z
+        .object({ object: z.object({ sha: oid }) })
+        .parse(await this.request(`${root}/git/ref/pull/${pr}/merge`, token)).object.sha
+    } catch (error) {
+      if (error instanceof GithubError && error.status === 404) return null
+      throw error
+    }
   }
 
   mergeTarget(target: Target) {

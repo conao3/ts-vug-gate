@@ -88,6 +88,7 @@ beforeAll(() => {
     http.get(`${repo}/git/ref/heads/master`, () =>
       HttpResponse.json({ object: { sha: sha("a") } }),
     ),
+    http.get(`${repo}/git/ref/pull/:pr/merge`, () => new HttpResponse(null, { status: 404 })),
     http.get(`${repo}/git/commits/:head`, ({ params }) =>
       HttpResponse.json({ sha: params.head, tree: { sha: sha("b") } }),
     ),
@@ -357,12 +358,14 @@ it("only squashes a matching candidate with the inspection App's successful chec
         state: "open",
         draft: false,
         merged: false,
-        merge_commit_sha: testMergeSha,
         user: { id: row.author },
         base: { ref: "master", repo: { id: 99 } },
         head: { sha: row.head, repo: { id: 99 } },
       })
     }),
+    http.get(`${repo}/git/ref/pull/9/merge`, () =>
+      HttpResponse.json({ object: { sha: testMergeSha } }),
+    ),
     http.get(`${repo}/git/commits/${testMergeSha}`, () =>
       HttpResponse.json({
         sha: testMergeSha,
@@ -533,11 +536,15 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
         state: row.merged ? "closed" : "open",
         draft: false,
         merged: row.merged,
-        merge_commit_sha: row.mergeCommit,
         user: { id: row.author },
         base: { ref: "master", repo: { id: 100 } },
         head: { sha: row.head, repo: { id: row.sameRepo ? 100 : 200 } },
       })
+    }),
+    http.get(`${strictRepo}/git/ref/pull/:pr/merge`, ({ params }) => {
+      const row = strictPulls.get(Number(params.pr))
+      if (!row?.mergeCommit) return new HttpResponse(null, { status: 404 })
+      return HttpResponse.json({ object: { sha: row.mergeCommit } })
     }),
     http.get(`${strictRepo}/git/commits/:oid`, ({ params }) => {
       const oid = String(params.oid)
