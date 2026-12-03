@@ -14,12 +14,22 @@ export default defineConfig({
           GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
           GITHUB_WEBHOOK_SECRET: "test-webhook",
           GITHUB_ACTIONS_TOKEN: "test-actions",
+          MERGE_APP_ID: "456",
+          MERGE_APP_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+          MERGE_INSTALLATION: JSON.stringify({
+            repo_id: 100,
+            installation_id: 20,
+            branch: "master",
+          }),
           MANAGEMENT_REPO: "example/gate",
           MANAGEMENT_REF: "master",
           MANAGEMENT_SHA: "0".repeat(40),
           MANAGEMENT_REPOSITORY_ID: "90",
           POLICY_DIGEST: "7".repeat(64),
-          TARGETS: JSON.stringify([{ repo: "example/packages", repo_id: 99, installation_id: 10 }]),
+          TARGETS: JSON.stringify([
+            { repo: "example/packages", repo_id: 99, installation_id: 10 },
+            { repo: "example/strict-packages", repo_id: 100, installation_id: 11 },
+          ]),
         },
       },
     }),
@@ -38,7 +48,10 @@ export default defineConfig({
   },
   run: {
     tasks: {
-      check: { command: "vp check && vitest run", cache: false },
+      check: {
+        command: "vp check && vitest run && python3 -m unittest discover -s test -p 'test_*.py'",
+        cache: false,
+      },
     },
   },
 })

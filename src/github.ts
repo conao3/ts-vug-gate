@@ -7,14 +7,16 @@ import type { Candidate, Env, Target } from "./protocol.ts"
 export const workflow = "merge-policy.yml"
 const api = "https://api.github.com"
 const check = "vug/merge-policy"
+export const verifiedMergeTreeCheck = "vug/verified-merge-tree"
 const pullSchema = z.object({
   number: id,
   user: z.object({ id }),
   state: z.enum(["open", "closed"]),
   draft: z.boolean(),
   merged: z.boolean(),
+  merge_commit_sha: oid.nullable().optional(),
   base: z.object({ ref: z.string(), repo: z.object({ id }) }),
-  head: z.object({ sha: oid }),
+  head: z.object({ sha: oid, repo: z.object({ id }).nullable().optional() }),
 })
 const repositorySchema = z.object({ id, full_name: repoName, default_branch: z.string() })
 const runSchema = z.object({
@@ -35,6 +37,15 @@ export class GithubError extends Error {
     path: string,
   ) {
     super(`GitHub ${method} ${path} returned ${status}`)
+  }
+}
+
+export class MergeMismatchError extends Error {
+  constructor(
+    readonly sha: string,
+    detail: string,
+  ) {
+    super(`Merged commit ${sha} differs from the inspected candidate: ${detail}`)
   }
 }
 
@@ -117,10 +128,12 @@ export class GitHub {
       head: head_sha,
       branch: pull.base.ref,
       merged: pull.merged,
+      mergeCommit: pull.merge_commit_sha ?? null,
+      sameRepo: pull.head.repo ? pull.head.repo.id === repository.id : false,
     }
     const policy_digest = digest.parse(this.env.POLICY_DIGEST)
     if (pull.state !== "open" || pull.draft || pull.base.ref !== repository.default_branch) {
-      return { ...state, candidate: null }
+      return { ...state, synced: false, candidate: null }
     }
     const ref = repository.default_branch.split("/").map(encodeURIComponent).join("/")
     const [base, head] = await Promise.all([
@@ -132,6 +145,11 @@ export class GitHub {
       ),
     ])
     if (head.sha !== head_sha) throw new Error("GitHub commit identity mismatch")
+    const comparison = z
+      .object({ status: z.string() })
+      .parse(
+        await this.request(`${root}/compare/${base.object.sha}...${head_sha}?per_page=1`, token),
+      )
     const candidate: Candidate = {
       repo: repository.full_name,
       repo_id: repository.id,
@@ -141,7 +159,7 @@ export class GitHub {
       tree_oid: head.tree.sha,
       policy_digest,
     }
-    return { ...state, candidate }
+    return { ...state, synced: comparison.status === "ahead", candidate }
   }
 
   mergeTarget(target: Target) {
@@ -204,25 +222,81 @@ export class GitHub {
     return false
   }
 
+  async updateBranch(target: Target, pr: number, expectedHeadSha: string) {
+    const token = await this.installation(target, true)
+    const root = `/repos/${target.repo}`
+    try {
+      await this.request(`${root}/pulls/${pr}/update-branch`, token, "PUT", {
+        expected_head_sha: expectedHeadSha,
+      })
+      return true
+    } catch (error) {
+      if (error instanceof GithubError && [403, 409, 422].includes(error.status)) return false
+      throw error
+    }
+  }
+
+  private async matchesMergeTree(
+    token: string,
+    root: string,
+    candidate: Candidate,
+    mergeCommitSha: string | null,
+  ) {
+    if (!mergeCommitSha || mergeCommitSha === candidate.head_sha) return false
+    const commit = z
+      .object({
+        sha: oid,
+        tree: z.object({ sha: oid }),
+        parents: z.array(z.object({ sha: oid })),
+      })
+      .parse(await this.request(`${root}/git/commits/${mergeCommitSha}`, token))
+    return (
+      commit.sha === mergeCommitSha &&
+      commit.parents.length === 2 &&
+      commit.parents[0]?.sha === candidate.base_sha &&
+      commit.parents[1]?.sha === candidate.head_sha &&
+      commit.tree.sha === candidate.tree_oid
+    )
+  }
+
+  async verifyMergeTree(target: Target, candidate: Candidate, mergeCommitSha: string | null) {
+    if (!mergeCommitSha || mergeCommitSha === candidate.head_sha) return null
+    const token = await this.installation(target)
+    const root = `/repos/${target.repo}`
+    if (!(await this.matchesMergeTree(token, root, candidate, mergeCommitSha))) return null
+    return this.check(
+      target,
+      candidate.pr,
+      mergeCommitSha,
+      {
+        status: "completed",
+        success: true,
+        summary: "Test merge commit parents and tree match the inspected candidate.",
+      },
+      undefined,
+      verifiedMergeTreeCheck,
+    )
+  }
+
   async squash(
     inspection: Target,
     target: Target & { branch: string },
     candidate: Candidate,
     checkId: number,
+    verifiedCheckId: number,
   ) {
     const root = `/repos/${target.repo}`
     const token = await this.installation(target, true)
-    const run = z
-      .object({
-        id,
-        app: z.object({ id }).nullable(),
-        name: z.string(),
-        external_id: z.string().nullable(),
-        head_sha: oid,
-        status: z.string(),
-        conclusion: z.string().nullable(),
-      })
-      .parse(await this.request(`${root}/check-runs/${checkId}`, token))
+    const checkRunSchema = z.object({
+      id,
+      app: z.object({ id }).nullable(),
+      name: z.string(),
+      external_id: z.string().nullable(),
+      head_sha: oid,
+      status: z.string(),
+      conclusion: z.string().nullable(),
+    })
+    const run = checkRunSchema.parse(await this.request(`${root}/check-runs/${checkId}`, token))
     if (
       run.id !== checkId ||
       run.app?.id !== Number(this.env.GITHUB_APP_ID) ||
@@ -246,10 +320,28 @@ export class GitHub {
     const latest = await this.snapshot(inspection, candidate.pr)
     if (
       latest.branch !== target.branch ||
+      !latest.synced ||
       !latest.candidate ||
-      !sameCandidate(candidate, latest.candidate)
+      !sameCandidate(candidate, latest.candidate) ||
+      !latest.mergeCommit ||
+      latest.mergeCommit === candidate.head_sha
     )
       return false
+    const verifiedRun = checkRunSchema.parse(
+      await this.request(`${root}/check-runs/${verifiedCheckId}`, token),
+    )
+    if (
+      verifiedRun.id !== verifiedCheckId ||
+      verifiedRun.app?.id !== Number(this.env.GITHUB_APP_ID) ||
+      verifiedRun.name !== verifiedMergeTreeCheck ||
+      verifiedRun.external_id !== `${target.repo_id}:${candidate.pr}` ||
+      verifiedRun.head_sha !== latest.mergeCommit ||
+      verifiedRun.head_sha === candidate.head_sha ||
+      verifiedRun.status !== "completed" ||
+      verifiedRun.conclusion !== "success"
+    )
+      return false
+    if (!(await this.matchesMergeTree(token, root, candidate, latest.mergeCommit))) return false
     const result = z.object({ merged: z.literal(true), sha: oid }).parse(
       await this.request(`${root}/pulls/${candidate.pr}/merge`, token, "PUT", {
         sha: candidate.head_sha,
@@ -267,7 +359,10 @@ export class GitHub {
       commit.parents.length !== 1 ||
       commit.parents[0]?.sha !== candidate.base_sha
     ) {
-      console.error("Merged commit differs from the inspected candidate", result.sha)
+      throw new MergeMismatchError(
+        result.sha,
+        `expected tree ${candidate.tree_oid} and parent ${candidate.base_sha}, got tree ${commit.tree.sha} and parents ${commit.parents.map((parent) => parent.sha).join(",")}`,
+      )
     }
     return true
   }
@@ -286,18 +381,25 @@ export class GitHub {
     return runSchema.parse(await this.managedRun(`runs/${run}`))
   }
 
-  async check(target: Target, pr: number, head: string, notice: Notice, knownId?: number) {
+  async check(
+    target: Target,
+    pr: number,
+    head: string,
+    notice: Notice,
+    knownId?: number,
+    checkName = check,
+  ) {
     const token = await this.installation(target)
     const root = `/repos/${target.repo}`
     const external_id = `${target.repo_id}:${pr}`
     const body = {
-      name: check,
+      name: checkName,
       external_id,
       status: notice.status,
       ...(notice.status === "completed"
         ? { conclusion: notice.success ? "success" : "failure" }
         : {}),
-      output: { title: check, summary: notice.summary },
+      output: { title: checkName, summary: notice.summary },
     }
     if (knownId === undefined || notice.status !== "completed") {
       const runs = z
@@ -308,7 +410,7 @@ export class GitHub {
         })
         .parse(
           await this.request(
-            `${root}/commits/${head}/check-runs?check_name=${encodeURIComponent(check)}&app_id=${encodeURIComponent(this.env.GITHUB_APP_ID)}&filter=all&per_page=100`,
+            `${root}/commits/${head}/check-runs?check_name=${encodeURIComponent(checkName)}&app_id=${encodeURIComponent(this.env.GITHUB_APP_ID)}&filter=all&per_page=100`,
             token,
           ),
         )

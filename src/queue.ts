@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers"
 import * as z from "zod"
-import { GitHub, GithubError, workflow } from "./github.ts"
+import { GitHub, GithubError, MergeMismatchError, workflow } from "./github.ts"
 import {
   candidateSchema,
   decisionSchema,
@@ -28,11 +28,15 @@ const entrySchema = z.object({
   author: id,
   head: oid,
   candidate: candidateSchema.nullable(),
-  phase: z.enum(["waiting", "deferred", "running", "done", "inactive"]),
+  phase: z.enum(["waiting", "deferred", "running", "done", "inactive", "waiting_for_sync"]),
   queued: z.number(),
   active: activeSchema.optional(),
   dirty: z.boolean(),
+  synced: z.boolean().optional(),
+  sameRepo: z.boolean().optional(),
+  syncAttempted: oid.optional(),
   checkId: id.optional(),
+  verifiedCheckId: id.optional(),
   superseded: z.object({ head: oid, checkId: id }).optional(),
   outcome: decisionSchema.optional(),
   managementShaMismatch: z.boolean().optional(),
@@ -64,6 +68,11 @@ function checkNotice(entry: Entry, approved = false) {
         status: "completed",
         summary: "The pull request is closed, draft, or targets another branch.",
       } as const
+    case "waiting_for_sync":
+      return {
+        status: "completed",
+        summary: "Waiting for the pull request branch to sync with the base branch.",
+      } as const
     case "done":
       return {
         status: "completed",
@@ -88,6 +97,7 @@ function sameSnapshot(entry: Entry, next: Snapshot) {
   return (
     entry.head === next.head &&
     entry.author === next.author &&
+    (entry.synced ?? true) === next.synced &&
     (entry.candidate && next.candidate
       ? sameCandidate(entry.candidate, next.candidate)
       : entry.candidate === next.candidate)
@@ -106,6 +116,24 @@ export class MergeQueue extends DurableObject<Env> {
     )
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS authors (id INTEGER PRIMARY KEY, last_served INTEGER NOT NULL)",
+    )
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    )
+  }
+
+  private isMergeHalted() {
+    return (
+      this.ctx.storage.sql
+        .exec<{ value: string }>("SELECT value FROM state WHERE key = 'merge_halted'")
+        .toArray().length > 0
+    )
+  }
+
+  private haltMerges(detail: { repo: string; pr: number; sha: string; reason: string }) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO state (key, value) VALUES ('merge_halted', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      JSON.stringify({ ...detail, at: Date.now() }),
     )
   }
 
@@ -166,9 +194,11 @@ export class MergeQueue extends DurableObject<Env> {
         ? "running"
         : !next.candidate
           ? "inactive"
-          : authorWaiting >= this.limit("WAITING_PER_AUTHOR")
-            ? "deferred"
-            : "waiting"
+          : !next.synced
+            ? "waiting_for_sync"
+            : authorWaiting >= this.limit("WAITING_PER_AUTHOR")
+              ? "deferred"
+              : "waiting"
       this.save({
         target,
         pr,
@@ -177,6 +207,8 @@ export class MergeQueue extends DurableObject<Env> {
         candidate: next.candidate,
         phase,
         dirty: !next.merged,
+        synced: next.synced,
+        sameRepo: next.sameRepo,
         queued: prior?.queued ?? Date.now(),
         active: prior?.active ? { ...prior.active, poll: 0 } : undefined,
         checkId: changedHead ? undefined : prior?.checkId,
@@ -376,6 +408,19 @@ export class MergeQueue extends DurableObject<Env> {
   }
 
   private finish(entry: Entry, outcome?: Decision, managementShaMismatch?: boolean) {
+    if (entry.candidate && entry.synced === false) {
+      this.save({
+        ...entry,
+        phase: "waiting_for_sync",
+        active: undefined,
+        outcome: undefined,
+        managementShaMismatch: undefined,
+        verifiedCheckId: undefined,
+        mergePending: false,
+        dirty: true,
+      })
+      return
+    }
     const changed =
       entry.candidate && entry.active && !sameCandidate(entry.candidate, entry.active.job)
     if (entry.candidate && changed) {
@@ -438,8 +483,9 @@ export class MergeQueue extends DurableObject<Env> {
         candidate &&
         (notice.outcome === "auto_merge" || (target && notice.outcome === "requires_approval"))
       let mergeBranchMatches = false
+      let latest: Snapshot | undefined
       if (eligible) {
-        const latest = await this.github.snapshot(notice.target, notice.pr)
+        latest = await this.github.snapshot(notice.target, notice.pr)
         mergeBranchMatches = latest.branch === target?.branch
         if (!sameSnapshot(notice, latest)) {
           this.replace(notice.target, notice.pr, latest)
@@ -460,31 +506,72 @@ export class MergeQueue extends DurableObject<Env> {
         checkNotice(notice, approved),
         notice.checkId,
       )
+      const readyToMerge = Boolean(
+        target &&
+        eligible &&
+        mergeBranchMatches &&
+        (!needsApproval || approved) &&
+        !this.isMergeHalted(),
+      )
+      const verifiedCheckId =
+        readyToMerge && candidate
+          ? await this.github.verifyMergeTree(notice.target, candidate, latest?.mergeCommit ?? null)
+          : null
       this.save({
         ...notice,
         checkId,
+        verifiedCheckId: verifiedCheckId ?? undefined,
         dirty: false,
-        mergePending: Boolean(
-          target && eligible && mergeBranchMatches && (!needsApproval || approved),
-        ),
+        mergePending: readyToMerge && verifiedCheckId !== null,
         approvalPoll: needsApproval && !approved ? Date.now() + APPROVAL_POLL : undefined,
       })
       return TICK
     }
-    const pending = entries.find((entry) => entry.mergePending)
-    if (pending?.candidate && pending.checkId) {
+    const sync = entries.find(
+      (entry) =>
+        entry.phase === "waiting_for_sync" &&
+        entry.candidate &&
+        entry.sameRepo &&
+        entry.syncAttempted !== entry.candidate.base_sha,
+    )
+    if (sync?.candidate) {
+      const target = this.github.mergeTarget(sync.target)
+      this.save({ ...sync, syncAttempted: sync.candidate.base_sha })
+      if (target) {
+        await this.github.updateBranch(target, sync.pr, sync.head)
+      }
+      return TICK
+    }
+    const pending = this.isMergeHalted() ? undefined : entries.find((entry) => entry.mergePending)
+    if (pending?.candidate && pending.checkId && pending.verifiedCheckId) {
       const target = this.github.mergeTarget(pending.target)
       if (target) {
         if (
           pending.outcome === "requires_approval" &&
           !(await this.github.approved(target, pending.candidate, pending.author))
         ) {
-          this.save({ ...pending, dirty: true, mergePending: false })
+          this.save({ ...pending, dirty: true, mergePending: false, verifiedCheckId: undefined })
           return TICK
         }
         try {
-          await this.github.squash(pending.target, target, pending.candidate, pending.checkId)
+          await this.github.squash(
+            pending.target,
+            target,
+            pending.candidate,
+            pending.checkId,
+            pending.verifiedCheckId,
+          )
         } catch (error) {
+          if (error instanceof MergeMismatchError) {
+            this.haltMerges({
+              repo: pending.target.repo,
+              pr: pending.pr,
+              sha: error.sha,
+              reason: error.message,
+            })
+            this.save({ ...pending, mergePending: false })
+            return TICK
+          }
           if (!(error instanceof GithubError) || ![405, 409, 422].includes(error.status))
             throw error
         }

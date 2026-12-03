@@ -12,7 +12,7 @@ import { afterAll, beforeAll, expect, it } from "vitest"
 import { Buffer } from "node:buffer"
 import * as z from "zod"
 import { dispatchSchema } from "../src/protocol.ts"
-import type { Dispatch, Env } from "../src/protocol.ts"
+import type { Decision, Dispatch, Env } from "../src/protocol.ts"
 
 const network = setupNetwork()
 declare global {
@@ -36,6 +36,7 @@ const snapshots = new Map([
 const closed = new Set<number>()
 const checks: {
   id: number
+  name: string
   head_sha?: string
   external_id: string
   status: string
@@ -44,6 +45,7 @@ const checks: {
 }[] = []
 const jobs: { candidate: Dispatch; status: string; conclusion: string | null }[] = []
 const checkBody = z.object({
+  name: z.string(),
   head_sha: z.string().optional(),
   external_id: z.string(),
   status: z.string(),
@@ -89,10 +91,14 @@ beforeAll(() => {
     http.get(`${repo}/git/commits/:head`, ({ params }) =>
       HttpResponse.json({ sha: params.head, tree: { sha: sha("b") } }),
     ),
-    http.get(`${repo}/commits/:head/check-runs`, ({ params }) => {
+    http.get(`${repo}/compare/:range`, () => HttpResponse.json({ status: "ahead" })),
+    http.get(`${repo}/commits/:head/check-runs`, ({ params, request }) => {
+      const checkName = new URL(request.url).searchParams.get("check_name")
       const latest = new Map(checks.map((entry) => [entry.id, entry]))
       return HttpResponse.json({
-        check_runs: [...latest.values()].filter((entry) => entry.head_sha === params.head),
+        check_runs: [...latest.values()].filter(
+          (entry) => entry.head_sha === params.head && (!checkName || entry.name === checkName),
+        ),
       })
     }),
     http.post(`${repo}/check-runs`, async ({ request }) => {
@@ -146,13 +152,22 @@ afterAll(() => network.disable())
 
 const stub = () => config.QUEUE.getByName("merge-policy")
 
-async function event(number: number, valid = true) {
-  const body = JSON.stringify({
-    number,
-    repository: { id: 99 },
-    action: "closed",
-    pull_request: { draft: true, head: { sha: sha("f") }, user: { id: 999 } },
-  })
+async function event(
+  number?: number,
+  valid = true,
+  repoId = 99,
+  kind: "pull_request" | "push" = "pull_request",
+) {
+  const body = JSON.stringify(
+    kind === "push"
+      ? { repository: { id: repoId } }
+      : {
+          number,
+          repository: { id: repoId },
+          action: "closed",
+          pull_request: { draft: true, head: { sha: sha("f") }, user: { id: 999 } },
+        },
+  )
   const encoder = new TextEncoder()
   const key = await crypto.subtle.importKey(
     "raw",
@@ -167,11 +182,16 @@ async function event(number: number, valid = true) {
   return worker.fetch("https://example.test/webhook", {
     method: "POST",
     body,
-    headers: { "x-hub-signature-256": `sha256=${signature}`, "x-github-event": "pull_request" },
+    headers: { "x-hub-signature-256": `sha256=${signature}`, "x-github-event": kind },
   })
 }
 
-async function result(candidate: Dispatch, run: number, workflowSha = config.MANAGEMENT_SHA) {
+async function result(
+  candidate: Dispatch,
+  run: number,
+  workflowSha = config.MANAGEMENT_SHA,
+  decision: Decision = "auto_merge",
+) {
   const token = await new SignJWT({
     repository: config.MANAGEMENT_REPO,
     repository_id: config.MANAGEMENT_REPOSITORY_ID,
@@ -191,9 +211,19 @@ async function result(candidate: Dispatch, run: number, workflowSha = config.MAN
     .sign(signing.privateKey)
   return worker.fetch("https://example.test/result", {
     method: "POST",
-    body: JSON.stringify({ candidate, decision: "auto_merge" }),
+    body: JSON.stringify({ candidate, decision }),
     headers: { authorization: `Bearer ${token}` },
   })
+}
+
+async function completeLatestJob(decision: Decision) {
+  const runNumber = jobs.length
+  const job = jobs[runNumber - 1]
+  if (!job) throw new Error("Missing dispatched job")
+  expect((await result(job.candidate, runNumber, config.MANAGEMENT_SHA, decision)).status).toBe(204)
+  job.status = "completed"
+  job.conclusion = "success"
+  return job
 }
 
 const stored = z.object({ pr: z.number(), phase: z.string() })
@@ -296,7 +326,7 @@ it("authenticates intake and results and preserves slots across replay, cancella
 }, 30_000)
 
 it("only squashes a matching candidate with the inspection App's successful check", async () => {
-  const { GitHub } = await import("../src/github.ts")
+  const { GitHub, MergeMismatchError } = await import("../src/github.ts")
   const github = new GitHub({
     ...config,
     GITHUB_APP_ID: "11",
@@ -306,16 +336,38 @@ it("only squashes a matching candidate with the inspection App's successful chec
   })
   const inspection = { repo: "example/packages", repo_id: 99, installation_id: 10 }
   const merger = github.mergeTarget(inspection)!
+  const testMergeSha = sha("e")
   snapshots.set(9, { author: 100, head: sha("9") })
-  const { candidate } = await github.snapshot(inspection, 9)
-  if (!candidate) throw new Error("Missing fixture candidate")
   let appId = 22
+  let verifiedHeadSha = testMergeSha
+  let mergedTreeSha = sha("b")
+  let mergedParentSha = sha("a")
   let merges = 0
   network.use(
     http.post(`${origin}/app/installations/20/access_tokens`, () =>
       HttpResponse.json({
         token: "merge-installation",
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+    ),
+    http.get(`${repo}/pulls/9`, () => {
+      const row = snapshots.get(9)!
+      return HttpResponse.json({
+        number: 9,
+        state: "open",
+        draft: false,
+        merged: false,
+        merge_commit_sha: testMergeSha,
+        user: { id: row.author },
+        base: { ref: "master", repo: { id: 99 } },
+        head: { sha: row.head, repo: { id: 99 } },
+      })
+    }),
+    http.get(`${repo}/git/commits/${testMergeSha}`, () =>
+      HttpResponse.json({
+        sha: testMergeSha,
+        tree: { sha: sha("b") },
+        parents: [{ sha: sha("a") }, { sha: sha("9") }],
       }),
     ),
     http.get(`${repo}/check-runs/123`, () =>
@@ -329,6 +381,17 @@ it("only squashes a matching candidate with the inspection App's successful chec
         conclusion: "success",
       }),
     ),
+    http.get(`${repo}/check-runs/124`, () =>
+      HttpResponse.json({
+        id: 124,
+        app: { id: appId },
+        name: "vug/verified-merge-tree",
+        external_id: "99:9",
+        head_sha: verifiedHeadSha,
+        status: "completed",
+        conclusion: "success",
+      }),
+    ),
     http.get(`${repo}/compare/:range`, () => HttpResponse.json({ status: "ahead" })),
     http.put(`${repo}/pulls/9/merge`, async ({ request }) => {
       expect(request.headers.get("authorization")).toBe("Bearer merge-installation")
@@ -337,28 +400,44 @@ it("only squashes a matching candidate with the inspection App's successful chec
       return HttpResponse.json({ merged: true, sha: sha("c") })
     }),
     http.get(`${repo}/git/commits/${sha("c")}`, () =>
-      HttpResponse.json({ tree: { sha: sha("b") }, parents: [{ sha: sha("a") }] }),
+      HttpResponse.json({ tree: { sha: mergedTreeSha }, parents: [{ sha: mergedParentSha }] }),
     ),
   )
 
-  expect(await github.squash(inspection, merger, candidate, 123)).toBe(false)
+  const { candidate } = await github.snapshot(inspection, 9)
+  if (!candidate) throw new Error("Missing fixture candidate")
+
+  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
   appId = 11
-  expect(await github.squash(inspection, merger, { ...candidate, base_sha: sha("d") }, 123)).toBe(
-    false,
-  )
-  expect(await github.squash(inspection, merger, { ...candidate, tree_oid: sha("d") }, 123)).toBe(
-    false,
-  )
+  expect(
+    await github.squash(inspection, merger, { ...candidate, base_sha: sha("d") }, 123, 124),
+  ).toBe(false)
+  expect(
+    await github.squash(inspection, merger, { ...candidate, tree_oid: sha("d") }, 123, 124),
+  ).toBe(false)
+  verifiedHeadSha = sha("9")
+  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
+  verifiedHeadSha = testMergeSha
   snapshots.set(9, { author: 100, head: sha("8") })
-  expect(await github.squash(inspection, merger, candidate, 123)).toBe(false)
+  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
   expect(merges).toBe(0)
   snapshots.set(9, { author: 100, head: sha("9") })
-  expect(await github.squash(inspection, merger, candidate, 123)).toBe(true)
+  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(true)
   expect(merges).toBe(1)
-  expect(await github.squash(inspection, { ...merger, branch: "other" }, candidate, 123)).toBe(
+  expect(await github.squash(inspection, { ...merger, branch: "other" }, candidate, 123, 124)).toBe(
     false,
   )
   expect(merges).toBe(1)
+
+  mergedTreeSha = sha("d")
+  await expect(github.squash(inspection, merger, candidate, 123, 124)).rejects.toThrow(
+    MergeMismatchError,
+  )
+  mergedTreeSha = sha("b")
+  mergedParentSha = sha("d")
+  await expect(github.squash(inspection, merger, candidate, 123, 124)).rejects.toThrow(
+    MergeMismatchError,
+  )
 
   const review = {
     id: 1,
@@ -384,3 +463,418 @@ it("only squashes a matching candidate with the inspection App's successful chec
   reviews.push({ ...review, id: 2, state: "DISMISSED" })
   expect(await github.approved(merger, candidate, 100)).toBe(false)
 })
+
+it("passes the four strict-branch-protection gate tests end-to-end", async () => {
+  const strictRepo = `${origin}/repos/example/strict-packages`
+  let baseSha = sha("a")
+  type StrictPull = {
+    author: number
+    head: string
+    tree: string
+    mergeCommit: string | null
+    mergeParents: string[]
+    mergeTree: string
+    sameRepo: boolean
+    synced: boolean
+    merged: boolean
+    reviews: {
+      id: number
+      state: string
+      commit_id: string | null
+      user: { id: number; login: string }
+    }[]
+    resultTree?: string
+    resultParent?: string
+  }
+  const strictPulls = new Map<number, StrictPull>()
+  const strictChecks: {
+    id: number
+    app: { id: number }
+    name: string
+    head_sha: string
+    external_id: string
+    status: string
+    conclusion?: string
+    output: { summary: string }
+  }[] = []
+  const mergedPrs: { pr: number; sha: string }[] = []
+  const updatedBranches: { pr: number; expected_head_sha: string }[] = []
+  const mergedCommits = new Map<string, { tree: string; parents: string[] }>()
+
+  network.use(
+    http.post(`${origin}/app/installations/11/access_tokens`, () =>
+      HttpResponse.json(
+        { token: "strict-inspection", expires_at: new Date(Date.now() + 3_600_000).toISOString() },
+        { status: 201 },
+      ),
+    ),
+    http.post(`${origin}/app/installations/20/access_tokens`, () =>
+      HttpResponse.json(
+        { token: "strict-merge", expires_at: new Date(Date.now() + 3_600_000).toISOString() },
+        { status: 201 },
+      ),
+    ),
+    http.get(strictRepo, () =>
+      HttpResponse.json({
+        id: 100,
+        full_name: "example/strict-packages",
+        default_branch: "master",
+      }),
+    ),
+    http.get(`${strictRepo}/git/ref/heads/master`, () =>
+      HttpResponse.json({ object: { sha: baseSha } }),
+    ),
+    http.get(`${strictRepo}/pulls/:pr`, ({ params }) => {
+      const pr = Number(params.pr)
+      const row = strictPulls.get(pr)
+      if (!row) return new HttpResponse(null, { status: 404 })
+      return HttpResponse.json({
+        number: pr,
+        state: row.merged ? "closed" : "open",
+        draft: false,
+        merged: row.merged,
+        merge_commit_sha: row.mergeCommit,
+        user: { id: row.author },
+        base: { ref: "master", repo: { id: 100 } },
+        head: { sha: row.head, repo: { id: row.sameRepo ? 100 : 200 } },
+      })
+    }),
+    http.get(`${strictRepo}/git/commits/:oid`, ({ params }) => {
+      const oid = String(params.oid)
+      const merged = mergedCommits.get(oid)
+      if (merged) {
+        return HttpResponse.json({
+          sha: oid,
+          tree: { sha: merged.tree },
+          parents: merged.parents.map((parent) => ({ sha: parent })),
+        })
+      }
+      for (const row of strictPulls.values()) {
+        if (row.head === oid) return HttpResponse.json({ sha: oid, tree: { sha: row.tree } })
+        if (row.mergeCommit === oid) {
+          return HttpResponse.json({
+            sha: oid,
+            tree: { sha: row.mergeTree },
+            parents: row.mergeParents.map((parent) => ({ sha: parent })),
+          })
+        }
+      }
+      return new HttpResponse(null, { status: 404 })
+    }),
+    http.get(`${strictRepo}/compare/:range`, ({ params }) => {
+      const range = String(params.range)
+      const [base, head] = range.split("...")
+      const row = [...strictPulls.values()].find((item) => item.head === head)
+      return HttpResponse.json({
+        status: row && row.synced && base === baseSha ? "ahead" : "diverged",
+      })
+    }),
+    http.get(`${strictRepo}/commits/:head/check-runs`, ({ params, request }) => {
+      const checkName = new URL(request.url).searchParams.get("check_name")
+      const latest = new Map(strictChecks.map((entry) => [entry.id, entry]))
+      return HttpResponse.json({
+        check_runs: [...latest.values()].filter(
+          (entry) => entry.head_sha === params.head && (!checkName || entry.name === checkName),
+        ),
+      })
+    }),
+    http.get(`${strictRepo}/check-runs/:id`, ({ params }) => {
+      const checkId = Number(params.id)
+      const found = strictChecks.findLast((entry) => entry.id === checkId)
+      if (!found) return new HttpResponse(null, { status: 404 })
+      return HttpResponse.json(found)
+    }),
+    http.post(`${strictRepo}/check-runs`, async ({ request }) => {
+      const body = checkBody.parse(await request.json())
+      const checkId = strictChecks.length + 500
+      strictChecks.push({
+        ...body,
+        id: checkId,
+        app: { id: Number(config.GITHUB_APP_ID) },
+        head_sha: body.head_sha ?? "",
+      })
+      return HttpResponse.json({ id: checkId }, { status: 201 })
+    }),
+    http.patch(`${strictRepo}/check-runs/:id`, async ({ request, params }) => {
+      const checkId = Number(params.id)
+      const before = strictChecks.findLast((entry) => entry.id === checkId)
+      const body = checkBody.parse(await request.json())
+      strictChecks.push({
+        ...before,
+        ...body,
+        id: checkId,
+        app: { id: Number(config.GITHUB_APP_ID) },
+        head_sha: body.head_sha ?? before?.head_sha ?? "",
+      })
+      return HttpResponse.json({ id: checkId })
+    }),
+    http.get(`${strictRepo}/pulls/:pr/reviews`, ({ params }) => {
+      const row = strictPulls.get(Number(params.pr))
+      return HttpResponse.json(row?.reviews ?? [])
+    }),
+    http.get(`${strictRepo}/collaborators/:login/permission`, ({ params }) =>
+      HttpResponse.json({
+        permission: params.login === "owner" ? "admin" : "write",
+        user: { id: params.login === "owner" ? 500 : 501 },
+      }),
+    ),
+    http.put(`${strictRepo}/pulls/:pr/update-branch`, async ({ params, request }) => {
+      const body = z.object({ expected_head_sha: z.string() }).parse(await request.json())
+      updatedBranches.push({ pr: Number(params.pr), expected_head_sha: body.expected_head_sha })
+      return new HttpResponse(null, { status: 202 })
+    }),
+    http.put(`${strictRepo}/pulls/:pr/merge`, async ({ params, request }) => {
+      const pr = Number(params.pr)
+      const row = strictPulls.get(pr)
+      if (!row) return new HttpResponse(null, { status: 404 })
+      const body = z
+        .object({ sha: z.string(), merge_method: z.literal("squash") })
+        .parse(await request.json())
+      mergedPrs.push({ pr, sha: body.sha })
+      const mergedSha = `${pr.toString(16).padStart(4, "0")}${"9".repeat(36)}`
+      mergedCommits.set(mergedSha, {
+        tree: row.resultTree ?? row.tree,
+        parents: [row.resultParent ?? baseSha],
+      })
+      row.merged = true
+      return HttpResponse.json({ merged: true, sha: mergedSha })
+    }),
+  )
+
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec("DELETE FROM queue")
+    state.storage.sql.exec("DELETE FROM authors")
+    state.storage.sql.exec("DELETE FROM state")
+  })
+
+  // Gate test 1: synchronized PR auto-merges without human review
+  const pr10Head = sha("1")
+  const pr10Tree = sha("b")
+  const pr10Merge = sha("c")
+  strictPulls.set(10, {
+    author: 201,
+    head: pr10Head,
+    tree: pr10Tree,
+    mergeCommit: pr10Merge,
+    mergeParents: [baseSha, pr10Head],
+    mergeTree: pr10Tree,
+    sameRepo: true,
+    synced: true,
+    merged: false,
+    reviews: [],
+  })
+  expect((await event(10, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("auto_merge")
+  await alarms(6)
+  expect(
+    strictChecks.some(
+      (entry) =>
+        entry.name === "vug/verified-merge-tree" &&
+        entry.head_sha === pr10Merge &&
+        entry.conclusion === "success",
+    ),
+  ).toBe(true)
+  expect(
+    strictChecks.some(
+      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr10Head,
+    ),
+  ).toBe(false)
+  expect(mergedPrs).toEqual([{ pr: 10, sha: pr10Head }])
+
+  // Gate test 2: approval_change PR waits for owner approval on latest head, then merges
+  const pr11Head = sha("2")
+  const pr11Tree = sha("3")
+  const pr11Merge = sha("4")
+  strictPulls.set(11, {
+    author: 202,
+    head: pr11Head,
+    tree: pr11Tree,
+    mergeCommit: pr11Merge,
+    mergeParents: [baseSha, pr11Head],
+    mergeTree: pr11Tree,
+    sameRepo: true,
+    synced: true,
+    merged: false,
+    reviews: [],
+  })
+  expect((await event(11, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("requires_approval")
+  await alarms(6)
+  expect(mergedPrs).toHaveLength(1)
+  expect(
+    strictChecks.some(
+      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr11Merge,
+    ),
+  ).toBe(false)
+  strictPulls.get(11)!.reviews.push({
+    id: 1,
+    state: "APPROVED",
+    commit_id: pr11Head,
+    user: { id: 500, login: "owner" },
+  })
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(entry, '$.approvalPoll', 1) WHERE repo = 100 AND pr = 11",
+    )
+  })
+  await alarms(6)
+  expect(
+    strictChecks.some(
+      (entry) =>
+        entry.name === "vug/verified-merge-tree" &&
+        entry.head_sha === pr11Merge &&
+        entry.conclusion === "success",
+    ),
+  ).toBe(true)
+  expect(mergedPrs).toEqual([
+    { pr: 10, sha: pr10Head },
+    { pr: 11, sha: pr11Head },
+  ])
+
+  // Gate test 3: base branch advance rejects stale test merge commit, syncs head, re-inspects, and merges
+  const pr12HeadOld = sha("5")
+  const pr12TreeOld = sha("6")
+  const pr12MergeOld = sha("7")
+  strictPulls.set(12, {
+    author: 203,
+    head: pr12HeadOld,
+    tree: pr12TreeOld,
+    mergeCommit: pr12MergeOld,
+    mergeParents: [baseSha, pr12HeadOld],
+    mergeTree: pr12TreeOld,
+    sameRepo: true,
+    synced: true,
+    merged: false,
+    reviews: [],
+  })
+  const pr13HeadFork = sha("8")
+  strictPulls.set(13, {
+    author: 204,
+    head: pr13HeadFork,
+    tree: sha("9"),
+    mergeCommit: null,
+    mergeParents: [],
+    mergeTree: sha("9"),
+    sameRepo: false,
+    synced: false,
+    merged: false,
+    reviews: [],
+  })
+  expect((await event(12, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("auto_merge")
+  // Run until verified-merge-tree is published and mergePending is set, before squash runs
+  await alarms(2)
+  expect(
+    strictChecks.some(
+      (entry) =>
+        entry.name === "vug/verified-merge-tree" &&
+        entry.head_sha === pr12MergeOld &&
+        entry.conclusion === "success",
+    ),
+  ).toBe(true)
+  // Advance base branch before merge executes
+  baseSha = sha("d")
+  strictPulls.get(12)!.synced = false
+  // Attempting pending merge with stale test merge commit must be rejected
+  await alarms(2)
+  expect(mergedPrs).toHaveLength(2)
+  // Push webhook refreshes PR 12 (same-repo -> update-branch) and fork PR 13 (stays waiting_for_sync)
+  expect((await event(13, true, 100)).status).toBe(202)
+  expect((await event(undefined, true, 100, "push")).status).toBe(202)
+  await alarms(8)
+  expect(updatedBranches).toEqual([{ pr: 12, expected_head_sha: pr12HeadOld }])
+  const queueStates = await entries()
+  expect(queueStates.find((row) => row.pr === 12)?.phase).toBe("waiting_for_sync")
+  expect(queueStates.find((row) => row.pr === 13)?.phase).toBe("waiting_for_sync")
+  // Sync PR 12 head onto new base with a new test merge commit and re-inspect
+  const pr12HeadNew = sha("e")
+  const pr12TreeNew = sha("f")
+  const pr12MergeNew = `1${"e".repeat(39)}`
+  strictPulls.set(12, {
+    ...strictPulls.get(12)!,
+    head: pr12HeadNew,
+    tree: pr12TreeNew,
+    mergeCommit: pr12MergeNew,
+    mergeParents: [baseSha, pr12HeadNew],
+    mergeTree: pr12TreeNew,
+    synced: true,
+  })
+  expect((await event(12, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("auto_merge")
+  await alarms(6)
+  expect(
+    strictChecks.some(
+      (entry) =>
+        entry.name === "vug/verified-merge-tree" &&
+        entry.head_sha === pr12MergeNew &&
+        entry.conclusion === "success",
+    ),
+  ).toBe(true)
+  expect(mergedPrs).toEqual([
+    { pr: 10, sha: pr10Head },
+    { pr: 11, sha: pr11Head },
+    { pr: 12, sha: pr12HeadNew },
+  ])
+
+  // Gate test 4: post-merge parent/tree mismatch persists merge_halted and stops all subsequent merges
+  const pr14Head = `2${"1".repeat(39)}`
+  const pr14Tree = `2${"2".repeat(39)}`
+  const pr14Merge = `2${"3".repeat(39)}`
+  strictPulls.set(14, {
+    author: 205,
+    head: pr14Head,
+    tree: pr14Tree,
+    mergeCommit: pr14Merge,
+    mergeParents: [baseSha, pr14Head],
+    mergeTree: pr14Tree,
+    sameRepo: true,
+    synced: true,
+    merged: false,
+    reviews: [],
+    resultTree: `2${"9".repeat(39)}`,
+  })
+  expect((await event(14, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("auto_merge")
+  await alarms(6)
+  expect(mergedPrs).toHaveLength(4)
+
+  // Verify merge_halted persists across Durable Object eviction
+  await evictDurableObject(stub())
+  const haltedRows = await runInDurableObject(stub(), (_instance, state) =>
+    state.storage.sql
+      .exec<{ value: string }>("SELECT value FROM state WHERE key = 'merge_halted'")
+      .toArray(),
+  )
+  expect(haltedRows).toHaveLength(1)
+
+  const pr15Head = `3${"1".repeat(39)}`
+  const pr15Tree = `3${"2".repeat(39)}`
+  const pr15Merge = `3${"3".repeat(39)}`
+  strictPulls.set(15, {
+    author: 206,
+    head: pr15Head,
+    tree: pr15Tree,
+    mergeCommit: pr15Merge,
+    mergeParents: [baseSha, pr15Head],
+    mergeTree: pr15Tree,
+    sameRepo: true,
+    synced: true,
+    merged: false,
+    reviews: [],
+  })
+  expect((await event(15, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("auto_merge")
+  await alarms(6)
+  expect(mergedPrs).toHaveLength(4)
+  expect(
+    strictChecks.some(
+      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr15Merge,
+    ),
+  ).toBe(false)
+}, 30_000)
