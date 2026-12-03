@@ -11,10 +11,7 @@ permissions:
   contents: read
 env:
   CANDIDATE: ${{ inputs.candidate }}
-  VUG: github:conao3/rust-vug/97793c0e4181399ae43c498faa460c71290dc188
-  VUG_WITH_CACHE: >-
-    (builtins.getFlake (builtins.getEnv "VUG")).packages.${builtins.currentSystem}.default.overrideAttrs
-    (old: { patches = (old.patches or []) ++ [ ./scripts/vug-verified-cache.patch ]; })
+  VUG: github:conao3/rust-vug/f6aeff524bbfadf472210c6f85897d937d18f01e
 jobs:
   inspect:
     runs-on: ubuntu-26.04
@@ -45,19 +42,14 @@ jobs:
     needs: inspect
     if: needs.inspect.outputs.targets != '[]'
     runs-on: ubuntu-26.04
-    timeout-minutes: 180
+    timeout-minutes: 60
     outputs:
       ids: ${{ steps.build.outputs.ids }}
-    env:
-      VUG_CACHE_PUBLIC_KEY: ${{ vars.VUG_CACHE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.0
-      - run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          nix build --impure --expr "$VUG_WITH_CACHE" -o "$RUNNER_TEMP/vug"
       - uses: actions/download-artifact@v8.0.2
         with:
           name: verified-inputs
@@ -65,25 +57,19 @@ jobs:
       - id: build
         env:
           PACKAGES: ${{ needs.inspect.outputs.targets }}
-          BUILD_FROM_SOURCE: ${{ needs.inspect.outputs.targets }}
         run: python3 scripts/inspect.py build
   repeat:
     needs: inspect
     if: needs.inspect.outputs.targets != '[]'
     runs-on: ubuntu-26.04
-    timeout-minutes: 180
+    timeout-minutes: 60
     outputs:
       ids: ${{ steps.build.outputs.ids }}
-    env:
-      VUG_CACHE_PUBLIC_KEY: ${{ vars.VUG_CACHE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.0
-      - run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          nix build --impure --expr "$VUG_WITH_CACHE" -o "$RUNNER_TEMP/vug"
       - uses: actions/download-artifact@v8.0.2
         with:
           name: verified-inputs
@@ -91,7 +77,6 @@ jobs:
       - id: build
         env:
           PACKAGES: ${{ needs.inspect.outputs.changed }}
-          BUILD_FROM_SOURCE: ${{ needs.inspect.outputs.targets }}
         run: python3 scripts/inspect.py build
   decide:
     name: Decide merge policy
