@@ -1,10 +1,13 @@
+import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import URLError
 
 
 def load_inspect(temp_dir: Path):
@@ -98,6 +101,48 @@ class InspectApprovalChangeTest(unittest.TestCase):
         self.assertEqual(outputs["changed"], ["hello"])
         self.assertEqual(outputs["targets"], [])
         self.assertEqual(planned, [])
+
+
+class TrustedSourceFallbackTest(unittest.TestCase):
+    def test_falls_back_to_hash_verified_mirror_on_network_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = load_inspect(Path(tmp))
+            module.SOURCES.mkdir(parents=True, exist_ok=True)
+            payload = b"verified-seed-binary"
+            digest = hashlib.sha256(payload).hexdigest()
+            seen = []
+
+            def fake_urlopen(url, timeout=30):
+                seen.append(url)
+                if len(seen) == 1:
+                    raise URLError("Connection reset by peer")
+                return io.BytesIO(payload)
+
+            with mock.patch.object(module, "urlopen", side_effect=fake_urlopen):
+                module.trusted_source("https://example.invalid/busybox", digest)
+
+            self.assertEqual(
+                seen,
+                [
+                    "https://example.invalid/busybox",
+                    f"https://tarballs.nixos.org/sha256/{digest}",
+                ],
+            )
+            self.assertEqual((module.SOURCES / digest).read_bytes(), payload)
+
+    def test_rejects_checksum_mismatch_across_all_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = load_inspect(Path(tmp))
+            module.SOURCES.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256(b"expected").hexdigest()
+
+            with mock.patch.object(
+                module, "urlopen", side_effect=lambda url, timeout=30: io.BytesIO(b"tampered")
+            ):
+                with self.assertRaises(ValueError):
+                    module.trusted_source("https://example.invalid/busybox", digest)
+
+            self.assertFalse((module.SOURCES / digest).exists())
 
 
 if __name__ == "__main__":

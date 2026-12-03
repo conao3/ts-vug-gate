@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -149,19 +150,40 @@ def seed_bytes(root):
     return data
 
 
+def trusted_source_urls(url, digest):
+    return [
+        url,
+        f"https://tarballs.nixos.org/sha256/{digest}",
+        f"https://web.archive.org/web/2024id_/{url}",
+    ]
+
+
 def trusted_source(url, digest):
     if not re.fullmatch(r"[0-9a-f]{64}", digest) or urlsplit(url).scheme != "https":
         raise ValueError("Expected an HTTPS source with a SHA-256 digest")
     destination = SOURCES / digest
     if destination.is_file():
         return
-    with urlopen(url, timeout=30) as response, destination.open("xb") as output:
-        checksum = hashlib.sha256()
-        while chunk := response.read(1024 * 1024):
-            output.write(chunk)
-            checksum.update(chunk)
-    if checksum.hexdigest() != digest:
-        raise ValueError("Trusted source checksum mismatch")
+    partial = SOURCES / f".{digest}.tmp"
+    last_error = None
+    for candidate_url in trusted_source_urls(url, digest):
+        partial.unlink(missing_ok=True)
+        try:
+            with urlopen(candidate_url, timeout=30) as response, partial.open("wb") as output:
+                checksum = hashlib.sha256()
+                while chunk := response.read(1024 * 1024):
+                    output.write(chunk)
+                    checksum.update(chunk)
+            if checksum.hexdigest() != digest:
+                partial.unlink(missing_ok=True)
+                last_error = ValueError("Trusted source checksum mismatch")
+                continue
+            partial.replace(destination)
+            return
+        except (URLError, TimeoutError, OSError) as error:
+            partial.unlink(missing_ok=True)
+            last_error = error
+    raise last_error or ValueError("Failed to fetch trusted source")
 
 
 def source_plan(identity, targets, changed, current_record):
