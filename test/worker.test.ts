@@ -226,7 +226,7 @@ async function completeLatestJob(decision: Decision) {
   return job
 }
 
-const stored = z.object({ pr: z.number(), phase: z.string() })
+const stored = z.object({ pr: z.number(), phase: z.string(), approvalPoll: z.number().optional() })
 async function entries() {
   return runInDurableObject(stub(), (_instance, state) =>
     state.storage.sql
@@ -655,7 +655,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     author: 201,
     head: pr10Head,
     tree: pr10Tree,
-    mergeCommit: pr10Merge,
+    mergeCommit: null,
     mergeParents: [baseSha, pr10Head],
     mergeTree: pr10Tree,
     sameRepo: true,
@@ -666,6 +666,16 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect((await event(10, true, 100)).status).toBe(202)
   await alarms(6)
   await completeLatestJob("auto_merge")
+  await alarms(6)
+  // GitHub has not computed the test merge commit yet: retry instead of dropping the merge
+  expect(mergedPrs).toEqual([])
+  expect((await entries()).find((row) => row.pr === 10)?.approvalPoll).toBeGreaterThan(0)
+  strictPulls.get(10)!.mergeCommit = pr10Merge
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(entry, '$.approvalPoll', 1) WHERE repo = 100 AND pr = 10",
+    )
+  })
   await alarms(6)
   expect(
     strictChecks.some(

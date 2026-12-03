@@ -523,7 +523,10 @@ export class MergeQueue extends DurableObject<Env> {
         verifiedCheckId: verifiedCheckId ?? undefined,
         dirty: false,
         mergePending: readyToMerge && verifiedCheckId !== null,
-        approvalPoll: needsApproval && !approved ? Date.now() + APPROVAL_POLL : undefined,
+        approvalPoll:
+          (needsApproval && !approved) || (readyToMerge && verifiedCheckId === null)
+            ? Date.now() + APPROVAL_POLL
+            : undefined,
       })
       return TICK
     }
@@ -553,8 +556,9 @@ export class MergeQueue extends DurableObject<Env> {
           this.save({ ...pending, dirty: true, mergePending: false, verifiedCheckId: undefined })
           return TICK
         }
+        let merged = false
         try {
-          await this.github.squash(
+          merged = await this.github.squash(
             pending.target,
             target,
             pending.candidate,
@@ -574,6 +578,15 @@ export class MergeQueue extends DurableObject<Env> {
           }
           if (!(error instanceof GithubError) || ![405, 409, 422].includes(error.status))
             throw error
+        }
+        if (!merged) {
+          this.save({
+            ...pending,
+            mergePending: false,
+            verifiedCheckId: undefined,
+            approvalPoll: Date.now() + APPROVAL_POLL,
+          })
+          return TICK
         }
       }
       this.save({ ...pending, mergePending: false })

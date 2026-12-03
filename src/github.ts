@@ -98,7 +98,7 @@ export class GitHub {
         {
           repository_ids: [target.repo_id],
           permissions: merge
-            ? { contents: "write", pull_requests: "read", checks: "read" }
+            ? { contents: "write", pull_requests: "write", checks: "read" }
             : { contents: "read", pull_requests: "read", checks: "write" },
         },
       ),
