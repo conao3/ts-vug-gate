@@ -517,6 +517,24 @@ export class MergeQueue extends DurableObject<Env> {
         readyToMerge && candidate
           ? await this.github.verifyMergeTree(notice.target, candidate, latest?.mergeCommit ?? null)
           : null
+      console.log(
+        JSON.stringify({
+          event: "notice",
+          repo: notice.target.repo,
+          pr: notice.pr,
+          head: notice.head,
+          phase: notice.phase,
+          outcome: notice.outcome,
+          eligible: Boolean(eligible),
+          mergeTarget: Boolean(target),
+          mergeBranchMatches,
+          mergeCommit: latest?.mergeCommit ?? null,
+          approved,
+          halted: this.isMergeHalted(),
+          readyToMerge,
+          verifiedCheckId,
+        }),
+      )
       this.save({
         ...notice,
         checkId,
@@ -579,6 +597,9 @@ export class MergeQueue extends DurableObject<Env> {
           if (!(error instanceof GithubError) || ![405, 409, 422].includes(error.status))
             throw error
         }
+        console.log(
+          JSON.stringify({ event: "merge", repo: pending.target.repo, pr: pending.pr, merged }),
+        )
         if (!merged) {
           this.save({
             ...pending,
