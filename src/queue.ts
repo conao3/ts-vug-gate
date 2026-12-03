@@ -24,6 +24,7 @@ import type { Decision, Env, Report, Target } from "./protocol.ts"
 const activeSchema = z.object({
   job: dispatchSchema,
   attempted: z.number().optional(),
+  management: oid.optional(),
   run: id.optional(),
   poll: z.number(),
   cancelled: z.boolean().optional(),
@@ -423,6 +424,7 @@ export class MergeQueue extends DurableObject<Env> {
       const latest = await this.github.snapshot(entry.target, entry.pr)
       if (!sameSnapshot(entry, latest)) return this.replace(entry.target, entry.pr, latest)
       active.attempted = Date.now() - 5_000
+      active.management = this.env.MANAGEMENT_SHA
       active.poll = Date.now() + POLL
       this.save(entry)
       try {
@@ -465,6 +467,20 @@ export class MergeQueue extends DurableObject<Env> {
       (row) => row.target.repo_id === entry.target.repo_id && row.pr === entry.pr,
     )
     if (!current) throw new Error("Missing queue entry")
+    if (
+      current.candidate &&
+      sameCandidate(current.candidate, active.job) &&
+      info.head_sha !== this.env.MANAGEMENT_SHA &&
+      active.management !== this.env.MANAGEMENT_SHA
+    ) {
+      this.save({
+        ...current,
+        phase: "running",
+        dirty: true,
+        active: { job: { ...current.candidate, id: crypto.randomUUID() }, poll: 0 },
+      })
+      return
+    }
     const verified =
       current.candidate &&
       sameCandidate(current.candidate, active.job) &&
