@@ -1,7 +1,7 @@
 import { createPrivateKey } from "node:crypto"
 import { importPKCS8, SignJWT } from "jose"
 import * as z from "zod"
-import { digest, id, oid, repoName, sameCandidate } from "./protocol.ts"
+import { approverUserIds, digest, id, oid, repoName, sameCandidate } from "./protocol.ts"
 import type { Candidate, Env, Target } from "./protocol.ts"
 
 export const workflow = "merge-policy.yml"
@@ -202,6 +202,7 @@ export class GitHub {
   }
 
   async approved(target: Target, candidate: Candidate, author: number) {
+    const approvers = approverUserIds(this.env)
     const token = await this.installation(target, true)
     const root = `/repos/${target.repo}`
     const reviewSchema = z.array(
@@ -241,7 +242,13 @@ export class GitHub {
               token,
             ),
           )
-        if (result.permission === "admin" && result.user.id === review.user.id) return true
+        if (
+          result.user.id === review.user.id &&
+          (result.permission === "admin" ||
+            (approvers.has(review.user.id) &&
+              ["admin", "maintain", "write"].includes(result.permission)))
+        )
+          return true
       }
       return false
     }

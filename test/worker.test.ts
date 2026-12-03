@@ -467,8 +467,41 @@ it("only squashes a matching candidate with the inspection App's successful chec
   expect(await github.approved(merger, candidate, 100)).toBe(false)
   permission = "admin"
   expect(await github.approved(merger, candidate, 100)).toBe(true)
+
+  const withApprovers = (ids: string | undefined) =>
+    new GitHub({
+      ...config,
+      GITHUB_APP_ID: "11",
+      MERGE_APP_ID: "22",
+      MERGE_APP_PRIVATE_KEY: config.GITHUB_APP_PRIVATE_KEY,
+      MERGE_INSTALLATION: JSON.stringify({ repo_id: 99, installation_id: 20, branch: "master" }),
+      APPROVER_USER_IDS: ids,
+    })
+  const approverGithub = withApprovers("[101]")
+  permission = "write"
+  expect(await approverGithub.approved(merger, candidate, 100)).toBe(true)
+  expect(await withApprovers("[102]").approved(merger, candidate, 100)).toBe(false)
+  expect(await withApprovers(undefined).approved(merger, candidate, 100)).toBe(false)
+  permission = "maintain"
+  expect(await approverGithub.approved(merger, candidate, 100)).toBe(true)
+  for (const denied of ["read", "none"]) {
+    permission = denied
+    expect(await approverGithub.approved(merger, candidate, 100)).toBe(false)
+  }
+  permission = "write"
+  expect(await approverGithub.approved(merger, candidate, 101)).toBe(false)
+  review.commit_id = sha("8")
+  expect(await approverGithub.approved(merger, candidate, 100)).toBe(false)
+  review.commit_id = sha("9")
+  await expect(withApprovers("[101").approved(merger, candidate, 100)).rejects.toThrow(
+    "APPROVER_USER_IDS must be a JSON array",
+  )
+  await expect(withApprovers('["sanchoris"]').approved(merger, candidate, 100)).rejects.toThrow()
+
   reviews.push({ ...review, id: 2, state: "DISMISSED" })
+  permission = "admin"
   expect(await github.approved(merger, candidate, 100)).toBe(false)
+  expect(await approverGithub.approved(merger, candidate, 100)).toBe(false)
 })
 
 it("passes the four strict-branch-protection gate tests end-to-end", async () => {
