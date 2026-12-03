@@ -272,7 +272,7 @@ def inspect(request):
     print(f"Check 2 / {scope['Scope']}")
     tools_api = tools(download=True)
     targets = []
-    if scope["ChangeClass"] == "record_change" and scope["Scope"] == "passed" and all(
+    if scope["ChangeClass"] in ("record_change", "approval_change") and scope["Scope"] == "passed" and all(
         row["status"] == "passed" for row in data["results"]
     ):
         names = set(changed)
