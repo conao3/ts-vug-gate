@@ -47,6 +47,7 @@ export type Env = {
   MERGE_APP_ID?: string
   MERGE_APP_PRIVATE_KEY?: string
   MERGE_INSTALLATION?: string
+  APPROVER_USER_IDS?: string
   MANAGEMENT_REPO: string
   MANAGEMENT_REF: string
   MANAGEMENT_SHA: string
@@ -68,6 +69,17 @@ export function sameCandidate(left: Candidate, right: Candidate) {
     left.tree_oid === right.tree_oid &&
     left.policy_digest === right.policy_digest
   )
+}
+
+export function approverUserIds(env: Env) {
+  if (!env.APPROVER_USER_IDS) return new Set<number>()
+  let value: unknown
+  try {
+    value = JSON.parse(env.APPROVER_USER_IDS)
+  } catch {
+    throw new Error("APPROVER_USER_IDS must be a JSON array of GitHub user IDs")
+  }
+  return new Set(z.array(id).parse(value))
 }
 
 export function targets(env: Env) {

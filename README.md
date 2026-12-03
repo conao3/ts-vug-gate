@@ -64,6 +64,8 @@ gh workflow run merge-policy.yml -f candidate='{"repo":"<OWNER>/<REPO>","base_sh
 4. The local secret JSON holds `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, and `GITHUB_ACTIONS_TOKEN`. Deploy with `pnpm exec wrangler deploy --config <LOCAL_CONFIG> --secrets-file <LOCAL_SECRET_JSON>`. Recompute the workflow SHA and policy digest when promoting a new managed workflow revision.
 5. Confirm GitHub's ping delivery and run the sandbox acceptance procedure before configuring a production target.
 
+A `requires_approval` candidate merges only after an `APPROVED` review on its current head from someone other than the author who has `admin` permission on the repository. A personal repository cannot grant `admin` to a collaborator, so the optional `APPROVER_USER_IDS` binding, a JSON array of numeric GitHub user IDs, also accepts reviews from those users when they have `write`, `maintain`, or `admin` permission. An invalid value fails approval checks.
+
 `TARGETS` controls where the inspection App handles PRs. The optional `MERGE_INSTALLATION` binding authorizes one repository and branch for automatic merging. For observation, register the repository in `TARGETS` and leave it outside `MERGE_INSTALLATION`.
 
 ## Sandbox acceptance
