@@ -340,7 +340,7 @@ it("only squashes a matching candidate with the inspection App's successful chec
   const testMergeSha = sha("e")
   snapshots.set(9, { author: 100, head: sha("9") })
   let appId = 22
-  let verifiedHeadSha = testMergeSha
+  let verifiedHeadSha = sha("9")
   let mergedTreeSha = sha("b")
   let mergedParentSha = sha("a")
   let merges = 0
@@ -418,9 +418,9 @@ it("only squashes a matching candidate with the inspection App's successful chec
   expect(
     await github.squash(inspection, merger, { ...candidate, tree_oid: sha("d") }, 123, 124),
   ).toBe(false)
-  verifiedHeadSha = sha("9")
-  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
   verifiedHeadSha = testMergeSha
+  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
+  verifiedHeadSha = sha("9")
   snapshots.set(9, { author: 100, head: sha("8") })
   expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
   expect(merges).toBe(0)
@@ -688,13 +688,13 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     strictChecks.some(
       (entry) =>
         entry.name === "vug/verified-merge-tree" &&
-        entry.head_sha === pr10Merge &&
+        entry.head_sha === pr10Head &&
         entry.conclusion === "success",
     ),
   ).toBe(true)
   expect(
     strictChecks.some(
-      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr10Head,
+      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr10Merge,
     ),
   ).toBe(false)
   expect(mergedPrs).toEqual([{ pr: 10, sha: pr10Head }])
@@ -722,7 +722,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect(mergedPrs).toHaveLength(1)
   expect(
     strictChecks.some(
-      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr11Merge,
+      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr11Head,
     ),
   ).toBe(false)
   strictPulls.get(11)!.reviews.push({
@@ -741,7 +741,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     strictChecks.some(
       (entry) =>
         entry.name === "vug/verified-merge-tree" &&
-        entry.head_sha === pr11Merge &&
+        entry.head_sha === pr11Head &&
         entry.conclusion === "success",
     ),
   ).toBe(true)
@@ -788,7 +788,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     strictChecks.some(
       (entry) =>
         entry.name === "vug/verified-merge-tree" &&
-        entry.head_sha === pr12MergeOld &&
+        entry.head_sha === pr12HeadOld &&
         entry.conclusion === "success",
     ),
   ).toBe(true)
@@ -827,7 +827,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     strictChecks.some(
       (entry) =>
         entry.name === "vug/verified-merge-tree" &&
-        entry.head_sha === pr12MergeNew &&
+        entry.head_sha === pr12HeadNew &&
         entry.conclusion === "success",
     ),
   ).toBe(true)
@@ -891,7 +891,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect(mergedPrs).toHaveLength(4)
   expect(
     strictChecks.some(
-      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr15Merge,
+      (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr15Head,
     ),
   ).toBe(false)
 }, 30_000)

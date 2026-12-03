@@ -278,11 +278,11 @@ export class GitHub {
     return this.check(
       target,
       candidate.pr,
-      mergeCommitSha,
+      candidate.head_sha,
       {
         status: "completed",
         success: true,
-        summary: "Test merge commit parents and tree match the inspected candidate.",
+        summary: `Test merge commit ${mergeCommitSha} has parents ${candidate.base_sha} and ${candidate.head_sha} and tree ${candidate.tree_oid}.`,
       },
       undefined,
       verifiedMergeTreeCheck,
@@ -346,8 +346,7 @@ export class GitHub {
       verifiedRun.app?.id !== Number(this.env.GITHUB_APP_ID) ||
       verifiedRun.name !== verifiedMergeTreeCheck ||
       verifiedRun.external_id !== `${target.repo_id}:${candidate.pr}` ||
-      verifiedRun.head_sha !== latest.mergeCommit ||
-      verifiedRun.head_sha === candidate.head_sha ||
+      verifiedRun.head_sha !== candidate.head_sha ||
       verifiedRun.status !== "completed" ||
       verifiedRun.conclusion !== "success"
     )
