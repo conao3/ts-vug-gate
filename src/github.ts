@@ -14,6 +14,7 @@ const pullSchema = z.object({
   state: z.enum(["open", "closed"]),
   draft: z.boolean(),
   merged: z.boolean(),
+  merge_commit_sha: oid.nullable().optional(),
   base: z.object({ ref: z.string(), repo: z.object({ id }) }),
   head: z.object({ sha: oid, repo: z.object({ id }).nullable().optional() }),
 })
@@ -48,6 +49,12 @@ export class MergeMismatchError extends Error {
   }
 }
 
+export class UnverifiedMergeError extends Error {
+  constructor(detail: string) {
+    super(`The merge result cannot be verified: ${detail}`)
+  }
+}
+
 export class GitHub {
   private readonly installations = new Map<string, { token: string; expires: number }>()
 
@@ -67,7 +74,10 @@ export class GitHub {
       body: input === undefined ? undefined : JSON.stringify(input),
       signal: AbortSignal.timeout(10_000),
     })
-    if (!response.ok) throw new GithubError(response.status, method, path)
+    if (!response.ok) {
+      await response.body?.cancel()
+      throw new GithubError(response.status, method, path)
+    }
     return response.status === 204 || response.status === 202 ? undefined : response.json()
   }
 
@@ -289,7 +299,7 @@ export class GitHub {
     )
   }
 
-  async squash(
+  async readyToMerge(
     inspection: Target,
     target: Target & { branch: string },
     candidate: Candidate,
@@ -351,29 +361,70 @@ export class GitHub {
       verifiedRun.conclusion !== "success"
     )
       return false
-    if (!(await this.matchesMergeTree(token, root, candidate, latest.mergeCommit))) return false
-    const result = z.object({ merged: z.literal(true), sha: oid }).parse(
-      await this.request(`${root}/pulls/${candidate.pr}/merge`, token, "PUT", {
+    return this.matchesMergeTree(token, root, candidate, latest.mergeCommit)
+  }
+
+  async mergeCandidate(target: Target & { branch: string }, candidate: Candidate) {
+    const token = await this.installation(target, true)
+    return z.object({ merged: z.literal(true), sha: oid }).parse(
+      await this.request(`/repos/${target.repo}/pulls/${candidate.pr}/merge`, token, "PUT", {
         sha: candidate.head_sha,
         merge_method: "squash",
       }),
-    )
+    ).sha
+  }
+
+  async mergeState(target: Target & { branch: string }, pr: number) {
+    const token = await this.installation(target, true)
+    const root = `/repos/${target.repo}`
+    const pull = pullSchema.parse(await this.request(`${root}/pulls/${pr}`, token))
+    if (pull.number !== pr || pull.base.repo.id !== target.repo_id) {
+      throw new UnverifiedMergeError(`pull request ${pr} identity mismatch`)
+    }
+    if (!pull.merged) return { merged: false, open: pull.state === "open" } as const
+    if (pull.merge_commit_sha) return { merged: true, sha: pull.merge_commit_sha } as const
+    const eventSchema = z.array(z.object({ event: z.string(), commit_id: oid.nullable() }))
+    for (let page = 1; page <= 10; page++) {
+      const events = eventSchema.parse(
+        await this.request(`${root}/issues/${pr}/events?per_page=100&page=${page}`, token),
+      )
+      const merged = events.findLast((event) => event.event === "merged" && event.commit_id)
+      if (merged?.commit_id) return { merged: true, sha: merged.commit_id } as const
+      if (events.length < 100) break
+    }
+    throw new UnverifiedMergeError(`pull request ${pr} is merged but its merge commit is unknown`)
+  }
+
+  async verifyMergedCommit(target: Target & { branch: string }, candidate: Candidate, sha: string) {
+    const token = await this.installation(target, true)
     const commit = z
       .object({
         tree: z.object({ sha: oid }),
         parents: z.array(z.object({ sha: oid })),
       })
-      .parse(await this.request(`${root}/git/commits/${result.sha}`, token))
+      .parse(await this.request(`/repos/${target.repo}/git/commits/${sha}`, token))
     if (
       commit.tree.sha !== candidate.tree_oid ||
       commit.parents.length !== 1 ||
       commit.parents[0]?.sha !== candidate.base_sha
     ) {
       throw new MergeMismatchError(
-        result.sha,
+        sha,
         `expected tree ${candidate.tree_oid} and parent ${candidate.base_sha}, got tree ${commit.tree.sha} and parents ${commit.parents.map((parent) => parent.sha).join(",")}`,
       )
     }
+  }
+
+  async squash(
+    inspection: Target,
+    target: Target & { branch: string },
+    candidate: Candidate,
+    checkId: number,
+    verifiedCheckId: number,
+  ) {
+    if (!(await this.readyToMerge(inspection, target, candidate, checkId, verifiedCheckId)))
+      return false
+    await this.verifyMergedCommit(target, candidate, await this.mergeCandidate(target, candidate))
     return true
   }
 

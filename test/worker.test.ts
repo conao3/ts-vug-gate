@@ -24,6 +24,7 @@ type WorkerEnv = Env
 const config = env
 const worker = SELF
 const sha = (digit: string) => digit.repeat(40)
+const mergedShaOf = (pr: number) => `${pr.toString(16).padStart(4, "0")}${"9".repeat(36)}`
 const origin = "https://api.github.com"
 const repo = `${origin}/repos/example/packages`
 const actions = `${origin}/repos/example/gate/actions`
@@ -503,6 +504,16 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   const mergedPrs: { pr: number; sha: string }[] = []
   const updatedBranches: { pr: number; expected_head_sha: string }[] = []
   const mergedCommits = new Map<string, { tree: string; parents: string[] }>()
+  const mergeShas = new Map<number, string>()
+  const mergeFailures = new Map<number, "before" | "after">()
+  const commitFailures = new Map<string, number>()
+  const hiddenMergeEvents = new Set<number>()
+  const refusedMerges: { pr: number; reason: string }[] = []
+  let interceptMerge: ((pr: number) => void) | undefined
+  const latestCheck = (name: string, head: string) =>
+    [...new Map(strictChecks.map((entry) => [entry.id, entry])).values()]
+      .filter((entry) => entry.name === name && entry.head_sha === head)
+      .at(-1)
 
   network.use(
     http.post(`${origin}/app/installations/11/access_tokens`, () =>
@@ -548,6 +559,11 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     }),
     http.get(`${strictRepo}/git/commits/:oid`, ({ params }) => {
       const oid = String(params.oid)
+      const failures = commitFailures.get(oid) ?? 0
+      if (failures > 0) {
+        commitFailures.set(oid, failures - 1)
+        return new HttpResponse(null, { status: 500 })
+      }
       const merged = mergedCommits.get(oid)
       if (merged) {
         return HttpResponse.json({
@@ -615,6 +631,18 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
       })
       return HttpResponse.json({ id: checkId })
     }),
+    http.get(`${strictRepo}/issues/:pr/events`, ({ params }) => {
+      const pr = Number(params.pr)
+      const merged = mergeShas.get(pr)
+      return HttpResponse.json(
+        merged && !hiddenMergeEvents.has(pr)
+          ? [
+              { event: "merged", commit_id: merged },
+              { event: "closed", commit_id: null },
+            ]
+          : [],
+      )
+    }),
     http.get(`${strictRepo}/pulls/:pr/reviews`, ({ params }) => {
       const row = strictPulls.get(Number(params.pr))
       return HttpResponse.json(row?.reviews ?? [])
@@ -637,21 +665,85 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
       const body = z
         .object({ sha: z.string(), merge_method: z.literal("squash") })
         .parse(await request.json())
+      interceptMerge?.(pr)
+      // Branch protection as observed on GitHub: the required check must succeed on the PR
+      // head (a check on refs/pull/<n>/merge is not counted), and strict mode refuses a head
+      // that does not contain the current base.
+      const required = latestCheck("vug/verified-merge-tree", body.sha)
+      const refusal =
+        body.sha !== row.head
+          ? "Head branch was modified."
+          : required?.conclusion !== "success" || required.app.id !== Number(config.GITHUB_APP_ID)
+            ? 'Required status check "vug/verified-merge-tree" is expected.'
+            : !row.synced || row.mergeParents[0] !== baseSha
+              ? "Head branch is not up to date with the base branch."
+              : undefined
+      if (refusal) {
+        refusedMerges.push({ pr, reason: refusal })
+        return HttpResponse.json({ message: refusal }, { status: 405 })
+      }
+      if (mergeFailures.get(pr) === "before") {
+        mergeFailures.delete(pr)
+        return new HttpResponse(null, { status: 502 })
+      }
       mergedPrs.push({ pr, sha: body.sha })
-      const mergedSha = `${pr.toString(16).padStart(4, "0")}${"9".repeat(36)}`
+      const mergedSha = mergedShaOf(pr)
       mergedCommits.set(mergedSha, {
         tree: row.resultTree ?? row.tree,
         parents: [row.resultParent ?? baseSha],
       })
+      mergeShas.set(pr, mergedSha)
       row.merged = true
+      if (mergeFailures.get(pr) === "after") {
+        mergeFailures.delete(pr)
+        return new HttpResponse(null, { status: 502 })
+      }
       return HttpResponse.json({ merged: true, sha: mergedSha })
     }),
   )
+
+  const stateRows = () =>
+    runInDurableObject(stub(), (_instance, state) => ({
+      halted: state.storage.sql
+        .exec<{ value: string }>("SELECT value FROM state WHERE key = 'merge_halted'")
+        .toArray(),
+      attempts: state.storage.sql
+        .exec<{ attempt: string }>("SELECT attempt FROM merge_attempts")
+        .toArray()
+        .map((row) =>
+          z
+            .object({ failures: z.number(), sha: z.string().optional() })
+            .parse(JSON.parse(row.attempt)),
+        ),
+    }))
+  const alarmsUntil = async (done: () => Promise<boolean>, limit = 30) => {
+    for (let index = 0; index < limit && !(await done()); index++) {
+      if (!(await runDurableObjectAlarm(stub()))) break
+    }
+    return done()
+  }
+  const strictPull = (pr: number, prefix: string): StrictPull => {
+    const head = `${prefix}${"1".repeat(39)}`
+    const tree = `${prefix}${"2".repeat(39)}`
+    return {
+      author: 300 + pr,
+      head,
+      tree,
+      mergeCommit: `${prefix}${"3".repeat(39)}`,
+      mergeParents: [baseSha, head],
+      mergeTree: tree,
+      sameRepo: true,
+      synced: true,
+      merged: false,
+      reviews: [],
+    }
+  }
 
   await runInDurableObject(stub(), (_instance, state) => {
     state.storage.sql.exec("DELETE FROM queue")
     state.storage.sql.exec("DELETE FROM authors")
     state.storage.sql.exec("DELETE FROM state")
+    state.storage.sql.exec("DELETE FROM merge_attempts")
   })
 
   // Gate test 1: synchronized PR auto-merges without human review
@@ -837,6 +929,73 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     { pr: 12, sha: pr12HeadNew },
   ])
 
+  // Base advances after the Worker verified the merge tree but before GitHub evaluates the
+  // merge: strict protection refuses the stale head, nothing is merged, and the verified check
+  // on the old head is revoked once the Worker sees the new base.
+  strictPulls.set(20, strictPull(20, "4"))
+  const pr20Head = strictPulls.get(20)!.head
+  expect((await event(20, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("auto_merge")
+  interceptMerge = (pr) => {
+    if (pr !== 20) return
+    baseSha = `4${"d".repeat(39)}`
+    strictPulls.get(20)!.synced = false
+    interceptMerge = undefined
+  }
+  await alarms(6)
+  expect(refusedMerges).toContainEqual({
+    pr: 20,
+    reason: "Head branch is not up to date with the base branch.",
+  })
+  expect(mergedPrs).toHaveLength(3)
+  expect(await stateRows()).toEqual({ halted: [], attempts: [] })
+  expect((await event(undefined, true, 100, "push")).status).toBe(202)
+  await alarms(8)
+  expect(latestCheck("vug/verified-merge-tree", pr20Head)).toMatchObject({
+    conclusion: "failure",
+    output: { summary: expect.stringContaining("no longer matches") },
+  })
+  expect((await entries()).find((row) => row.pr === 20)?.phase).toBe("waiting_for_sync")
+
+  // The merge API fails after GitHub merged and the merged commit cannot be read at first: the
+  // persisted attempt survives eviction and the closed pull request, and is cleared only after
+  // the merged commit is verified.
+  strictPulls.set(21, strictPull(21, "5"))
+  mergeFailures.set(21, "after")
+  commitFailures.set(mergedShaOf(21), 2)
+  expect((await event(21, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("auto_merge")
+  expect(
+    await alarmsUntil(async () => (await stateRows()).attempts.some((row) => row.failures > 0)),
+  ).toBe(true)
+  expect(mergedPrs.at(-1)).toEqual({ pr: 21, sha: strictPulls.get(21)!.head })
+  await runInDurableObject(stub(), (_instance, state) => state.storage.deleteAlarm())
+  await evictDurableObject(stub())
+  expect((await stateRows()).attempts).toEqual([{ failures: 1, sha: mergedShaOf(21) }])
+  expect((await event(21, true, 100)).status).toBe(202)
+  expect(await alarmsUntil(async () => (await stateRows()).attempts.length === 0)).toBe(true)
+  expect((await stateRows()).halted).toEqual([])
+
+  // The merge API fails before anything merged: the attempt waits for the result to settle,
+  // then the candidate is verified and merged again.
+  strictPulls.set(22, strictPull(22, "6"))
+  mergeFailures.set(22, "before")
+  expect((await event(22, true, 100)).status).toBe(202)
+  await alarms(6)
+  await completeLatestJob("auto_merge")
+  expect(await alarmsUntil(async () => (await stateRows()).attempts.length > 0)).toBe(true)
+  await alarms(3)
+  expect((await stateRows()).attempts).toHaveLength(1)
+  expect(mergedPrs.filter((row) => row.pr === 22)).toEqual([])
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec("UPDATE merge_attempts SET attempt = json_set(attempt, '$.started', 0)")
+  })
+  await alarms(10)
+  expect(mergedPrs.filter((row) => row.pr === 22)).toHaveLength(1)
+  expect(await stateRows()).toEqual({ halted: [], attempts: [] })
+
   // Gate test 4: post-merge parent/tree mismatch persists merge_halted and stops all subsequent merges
   const pr14Head = `2${"1".repeat(39)}`
   const pr14Tree = `2${"2".repeat(39)}`
@@ -857,8 +1016,12 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect((await event(14, true, 100)).status).toBe(202)
   await alarms(6)
   await completeLatestJob("auto_merge")
-  await alarms(6)
-  expect(mergedPrs).toHaveLength(4)
+  expect(
+    await alarmsUntil(
+      async () => latestCheck("vug/verified-merge-tree", pr14Head)?.conclusion === "failure",
+    ),
+  ).toBe(true)
+  expect(mergedPrs).toHaveLength(6)
 
   // Verify merge_halted persists across Durable Object eviction
   await evictDurableObject(stub())
@@ -888,10 +1051,42 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   await alarms(6)
   await completeLatestJob("auto_merge")
   await alarms(6)
-  expect(mergedPrs).toHaveLength(4)
+  expect(mergedPrs).toHaveLength(6)
   expect(
     strictChecks.some(
       (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr15Head,
     ),
   ).toBe(false)
-}, 30_000)
+  expect(latestCheck("vug/merge-policy", pr15Head)).toMatchObject({
+    conclusion: "failure",
+    output: { summary: expect.stringContaining("Merging is halted") },
+  })
+
+  // A merged pull request whose merge commit cannot be identified halts merging.
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec("DELETE FROM state")
+  })
+  strictPulls.set(23, strictPull(23, "7"))
+  mergeFailures.set(23, "after")
+  hiddenMergeEvents.add(23)
+  expect((await event(23, true, 100)).status).toBe(202)
+  expect(await alarmsUntil(async () => jobs.at(-1)?.candidate.pr === 23)).toBe(true)
+  await completeLatestJob("auto_merge")
+  expect(await alarmsUntil(async () => (await stateRows()).halted.length > 0)).toBe(true)
+  expect((await stateRows()).halted[0]?.value).toContain("merge commit is unknown")
+  expect((await stateRows()).attempts).toEqual([])
+
+  // A merged commit that stays unreadable halts merging after repeated failures.
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec("DELETE FROM state")
+  })
+  strictPulls.set(24, strictPull(24, "8"))
+  mergeFailures.set(24, "after")
+  commitFailures.set(mergedShaOf(24), 10)
+  expect((await event(24, true, 100)).status).toBe(202)
+  expect(await alarmsUntil(async () => jobs.at(-1)?.candidate.pr === 24)).toBe(true)
+  await completeLatestJob("auto_merge")
+  expect(await alarmsUntil(async () => (await stateRows()).halted.length > 0)).toBe(true)
+  expect((await stateRows()).halted[0]?.value).toContain("could not be read after 5 attempts")
+  expect(mergedPrs.map((row) => row.pr)).toEqual([10, 11, 12, 21, 22, 14, 23, 15, 24])
+}, 60_000)
