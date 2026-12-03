@@ -105,11 +105,11 @@ class InspectStarlarkTest(unittest.TestCase):
         self.assertEqual(outputs["targets"], ["hello"])
         self.assertIsNotNone(manifest)
 
-    def test_repository_change_skips_isolated_nix_plan(self):
+    def test_repository_change_runs_isolated_nix_plan(self):
         outputs, manifest = self.run_inspect_case("repository_change")
         self.assertEqual(outputs["changed"], ["hello"])
-        self.assertEqual(outputs["targets"], [])
-        self.assertIsNone(manifest)
+        self.assertEqual(outputs["targets"], ["hello"])
+        self.assertEqual(manifest["targets"], ["hello"])
 
     def test_overlay_record_skips_nix_output_plan(self):
         overlay = {

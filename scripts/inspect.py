@@ -223,8 +223,7 @@ def inspect(request):
     print(f"Check 2 / {scope['Scope']}")
     targets = []
     if (
-        scope["ChangeClass"] in ("record_change", "approval_change")
-        and scope["Scope"] in ("passed", "requires_approval")
+        scope["Scope"] in ("passed", "requires_approval")
         and all(row["status"] in ("passed", "requires_approval") for row in data["results"])
     ):
         names = sorted(set(changed))
