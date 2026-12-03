@@ -3,27 +3,28 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
-import tomllib
-from urllib.parse import urlsplit
-from urllib.request import urlopen
 
 TEMP = Path(os.environ["RUNNER_TEMP"])
 OBJECTS = TEMP / "objects.git"
 POLICY = Path("policy/provenance.json")
 VUG = TEMP / "vug/bin/vug"
-CACHE_URL = "https://pub-da78c0bd9fc84d998fefca158806f160.r2.dev"
 VERIFIED = TEMP / "verified-inputs"
 SOURCES = VERIFIED / "sources"
-PIN = "221f987cea759e0bab03d8f4bc37825d38656183"
-SEED = "3a67c035370f4bc2a65c394165f53b6ca6e604947bce32f6b26d7c9723c584c9"
-SCRIPT = "fe8edd578fa0e5a5e2b89cab43f5dc7f121317fd601124bf823fd4192cdb549c"
 IDENTITY = ("base_sha", "head_sha", "tree_oid", "policy_digest")
 HEX = re.compile("[0-9a-f]{40}")
 PACKAGE = re.compile("[a-z0-9][a-z0-9+._-]{0,63}")
-CORE = ["binutils", "make", "musl", "vug"]
+VERSION_RECORD = re.compile(r"packages/[^/]+/([^/]+)/versions/[^/]+\.star")
+RECORD_FILE = re.compile(r"packages/[^/]+/[^/]+/(?:package|versions/[^/]+)\.star")
+ATTRIBUTE = re.compile(r"[A-Za-z0-9_+'-]+")
+OUTPUT = re.compile(r"[a-z0-9][a-z0-9+._-]{0,63}")
+SYSTEM = re.compile(r"[a-z0-9_]+-[a-z0-9_]+")
+NIX32 = "0123456789abcdfghijklmnpqrsvwxyz"
+STORE_PATH = re.compile(rf"/nix/store/[{NIX32}]{{32}}-[A-Za-z0-9+._?=-]+")
+CACHE = "https://cache.nixos.org"
+CACHE_KEY = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="  # gitleaks:allow
+CORE = ["vug"]
 
 
 def command(*args, **kwargs):
@@ -49,8 +50,9 @@ def tree(sha):
 
 
 def materialize(entries, destination):
+    destination.mkdir(parents=True, exist_ok=True)
     for path, (mode, oid) in entries.items():
-        if not path.startswith(("packages/", "services/", "systems/")) and path != "seed.toml":
+        if not path.startswith(("packages/", "lib/")):
             continue
         if mode not in ("100644", "100755") or any(
             part.lower() in ("", ".", "..", ".git") for part in path.split("/")
@@ -61,15 +63,25 @@ def materialize(entries, destination):
         target.write_bytes(object_bytes(oid))
 
 
-def side(path, entry):
+def check_tree(root):
+    result = subprocess.run(
+        [VUG, "record", "check-tree", "--root", root, "--evaluated"],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        report = {}
+    return result.returncode, report.get("Records", {}) if result.returncode == 0 else {}
+
+
+def side(path, entry, records):
     if entry is None:
         return None
-    mode, oid = entry
+    mode, _ = entry
     value = {"mode": mode}
-    if mode in ("100644", "100755") and re.fullmatch(
-        r"packages/[^/]+/[^/]+/(?:package\.toml|versions/[^/]+\.toml)", path
-    ):
-        value["text"] = object_bytes(oid).decode("utf-8")
+    if mode in ("100644", "100755") and RECORD_FILE.fullmatch(path) and path in records:
+        value["evaluated"] = records[path]
     return value
 
 
@@ -89,31 +101,20 @@ def prepare(request):
     if request.get("id") and any(request[k] != v for k, v in identity.items()):
         raise ValueError("Candidate identity mismatch")
     before, after = tree(base), tree(head)
+    materialize(after, TEMP / "candidate")
+    materialize(before, TEMP / "base")
+    _, base_records = check_tree(TEMP / "base")
+    code, records = check_tree(TEMP / "candidate")
     changes = [
-        dict(path=path, before=side(path, before.get(path)), after=side(path, after.get(path)))
+        dict(
+            path=path,
+            before=side(path, before.get(path), base_records),
+            after=side(path, after.get(path), records),
+        )
         for path in sorted(before.keys() | after.keys())
         if before.get(path) != after.get(path)
     ]
-    materialize(after, TEMP / "candidate")
-    materialize(before, TEMP / "base")
-    return identity, changes
-
-
-def tools(download=False):
-    path = VERIFIED / "package-builds.py"
-    if download:
-        with urlopen(f"https://raw.githubusercontent.com/conao3/vug-packages/{PIN}/.github/scripts/package-builds.py",
-                     timeout=30) as response:
-            data = response.read(64 * 1024)
-    else:
-        data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != SCRIPT:
-        raise ValueError("Build script checksum mismatch")
-    if download:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    import runpy
-    return runpy.run_path(str(path))
+    return identity, changes, code, records
 
 
 def record(check, target, identity, status):
@@ -136,126 +137,74 @@ def emit(**values):
             output.write(f"{key}={json.dumps(value, separators=(',', ':'))}\n")
 
 
-def package_dir(root, name):
-    if not PACKAGE.fullmatch(name):
-        raise ValueError("Invalid package name")
-    return root / "packages" / (name[:2] if len(name) > 1 else name + "_") / name
-
-
-def seed_bytes(root):
-    data = (root / "seed.toml").read_bytes()
-    if hashlib.sha256(data).hexdigest() != SEED:
-        raise ValueError("Candidate seed does not match policy")
-    return data
-
-
-def trusted_source(url, digest):
-    if not re.fullmatch(r"[0-9a-f]{64}", digest) or urlsplit(url).scheme != "https":
-        raise ValueError("Expected an HTTPS source with a SHA-256 digest")
-    destination = SOURCES / digest
-    if destination.is_file():
-        return
-    with urlopen(url, timeout=30) as response, destination.open("xb") as output:
-        checksum = hashlib.sha256()
-        while chunk := response.read(1024 * 1024):
-            output.write(chunk)
-            checksum.update(chunk)
-    if checksum.hexdigest() != digest:
-        raise ValueError("Trusted source checksum mismatch")
-
-
-def source_plan(identity, targets, changed, current_record):
-    SOURCES.mkdir(parents=True, exist_ok=True)
-    manifest = []
-
-    def record_input(kind, name, version, digest, commit, path):
-        if not (SOURCES / digest).is_file():
-            raise ValueError(f"Missing verified bytes for {name} {version}: {path}")
-        manifest.append(dict(kind=kind, name=name, version=version, sha256=digest,
-                             commit=commit, path=path))
-
-    candidate_root = TEMP / "candidate"
-    for name, source in sorted(tomllib.loads(seed_bytes(candidate_root).decode()).items()):
-        digest = source["sha256"]
-        trusted_source(source["url"], digest)
-        record_input("seed", name, None, digest, identity["base_sha"], "seed.toml")
-
-    pending = list(reversed(targets))
-    visited = set()
-    while pending:
-        name = pending.pop()
-        if name in visited:
-            continue
-        visited.add(name)
-        candidate = package_dir(candidate_root, name)
-        version, entry = current_record(candidate)
-        version_path = f"versions/{version}.toml"
-        if name in changed:
-            kind, commit = "candidate", identity["head_sha"]
-            directory = candidate
-        else:
-            kind, commit = "base", identity["base_sha"]
-            directory = package_dir(TEMP / "base", name)
-            original = (directory / version_path).read_bytes()
-            if original != (candidate / version_path).read_bytes():
-                raise ValueError(f"Candidate differs from the trusted base record for {name}")
-            entry = tomllib.loads(original.decode())
-            trusted_source(entry["source"]["url"], entry["source"]["sha256"])
-        digest = entry["source"]["sha256"]
-        record_input(kind, name, version, digest, commit, version_path)
-        for patch in entry.get("patches", []):
-            path = f"patches/{patch}"
-            payload = (directory / path).read_bytes()
-            digest = hashlib.sha256(payload).hexdigest()
-            if kind == "base":
-                if payload != (candidate / path).read_bytes():
-                    raise ValueError(f"Candidate differs from the trusted base patch for {name}")
-                (SOURCES / digest).write_bytes(payload)
-            record_input(kind, name, version, digest, commit, path)
-
-        dependencies = entry.get("dependencies", {})
-        selectors = [
-            *dependencies.get("build", []),
-            *dependencies.get("run", []),
-            *dependencies.get("expose", []),
-        ]
-        for output in entry.get("outputs", {}).values():
-            selectors.extend(output.get("run", []))
-        for selector in selectors:
-            dependency = selector.partition(":")[0]
-            if dependency:
-                pending.append(dependency)
-
-    for name in targets:
-        candidate = package_dir(candidate_root, name)
-        version, _ = current_record(candidate)
-        historical = package_dir(TEMP / "base", name) / "versions"
-        for file in (candidate / "versions").glob("*.toml"):
-            original = historical / file.name
-            if file.stem != version and (
-                not original.is_file() or file.read_bytes() != original.read_bytes()
-            ):
-                raise ValueError("A changed version is outside the selected build plan")
-
-    shutil.move(candidate_root, VERIFIED / "candidate")
-    (VERIFIED / "manifest.json").write_text(
-        json.dumps(dict(identity=identity, targets=targets, inputs=manifest))
+def nix_output(path, build):
+    if not isinstance(build, dict) or build.get("kind") != "nix-output":
+        raise ValueError(f"{path}: only nix-output records run isolated checks")
+    attribute = build["nix_attribute"]
+    outputs = build["outputs"]
+    if (
+        not HEX.fullmatch(build["nixpkgs_rev"])
+        or not SYSTEM.fullmatch(build["nix_system"])
+        or not attribute
+        or not outputs
+        or not all(isinstance(name, str) and ATTRIBUTE.fullmatch(name) for name in attribute)
+        or not all(isinstance(name, str) and OUTPUT.fullmatch(name) for name in outputs)
+    ):
+        raise ValueError(f"{path}: invalid nix-output record")
+    return dict(
+        kind="nix-output",
+        nixpkgs_rev=build["nixpkgs_rev"],
+        nix_system=build["nix_system"],
+        nix_attribute=list(attribute),
+        outputs=list(outputs),
     )
-    blobs = list(SOURCES.iterdir())
-    size = sum(path.stat().st_size for path in blobs)
-    print(f"Verified source payload: {len(blobs)} blobs, {size} bytes")
+
+
+def nix_plan(identity, targets, records):
+    plan = {}
+    for name in targets:
+        rows = {
+            path: nix_output(path, value.get("build"))
+            for path, value in sorted(records.items())
+            if (match := VERSION_RECORD.fullmatch(path)) and match[1] == name
+        }
+        if not rows:
+            raise ValueError(f"{name}: no version records")
+        plan[name] = rows
+    VERIFIED.mkdir(parents=True, exist_ok=True)
+    (VERIFIED / "manifest.json").write_text(
+        json.dumps(dict(identity=identity, targets=targets, records=plan))
+    )
+    print(f"Verified plan: {sum(len(rows) for rows in plan.values())} nix-output records")
+
+
+def affected_from_changes(changes):
+    names = set()
+    for change in changes:
+        parts = change["path"].split("/")
+        if len(parts) >= 4 and parts[0] == "packages" and PACKAGE.fullmatch(parts[2]):
+            names.add(parts[2])
+    return sorted(names)
 
 
 def inspect(request):
-    identity, changes = prepare(request)
+    identity, changes, code, records = prepare(request)
     data = dict(schema_version=1, identity=identity, core_packages=CORE,
                 changes=changes, required_checks=[], results=[])
+    outside = any(not change["path"].startswith("packages/") for change in changes)
+    result = "passed" if code == 0 else "failed"
+    if code != 0:
+        changed = affected_from_changes(changes)
+        format_targets = changed + (["."] if outside or not changed else [])
+        data["required_checks"] = [dict(check=1, target=target) for target in format_targets]
+        data["results"] = [record(1, target, identity, "failed") for target in format_targets]
+        for row in data["results"]:
+            print(f"Check {row['check']} / {row['target']} / {row['status']}")
+        (TEMP / "inspection.json").write_text(json.dumps(data))
+        emit(changed=changed, targets=[])
+        return
     scope = decide(data)
     changed = scope["AffectedPackages"]
-    outside = any(not change["path"].startswith("packages/") for change in changes)
-    code = subprocess.run([VUG, "record", "check-tree", "--root", TEMP / "candidate"],
-                          stdout=subprocess.PIPE).returncode
-    result = "passed" if code == 0 else "failed"
     format_targets = changed + (["."] if outside or not changed else [])
     data["required_checks"] = [
         dict(check=check, target=target)
@@ -263,77 +212,84 @@ def inspect(request):
         for check in (3, 4, 5, 6, 7, 8)
     ] + [dict(check=1, target=target) for target in format_targets]
     data["results"] = [record(1, target, identity, result) for target in format_targets]
+    SOURCES.mkdir(parents=True, exist_ok=True)
     provenance = vug("verify-provenance", "--root", OBJECTS, "--policy",
-                     f"file://{POLICY.resolve()}", "--source-cache-dir", SOURCES, request=dict(schema_version=1, identity=identity),
+                     f"file://{POLICY.resolve()}", "--source-cache-dir", SOURCES,
+                     request=dict(schema_version=1, identity=identity),
                      path=TEMP / "provenance-input.json")
     data["results"].extend(provenance["Results"])
     for row in data["results"]:
         print(f"Check {row['check']} / {row['target']} / {row['status']}")
     print(f"Check 2 / {scope['Scope']}")
-    tools_api = tools(download=True)
     targets = []
-    if scope["ChangeClass"] in ("record_change", "approval_change") and scope["Scope"] == "passed" and all(
-        row["status"] == "passed" for row in data["results"]
+    if (
+        scope["ChangeClass"] in ("record_change", "approval_change")
+        and scope["Scope"] in ("passed", "requires_approval")
+        and all(row["status"] in ("passed", "requires_approval") for row in data["results"])
     ):
-        names = set(changed)
-        reverse = tools_api["reverse_dependencies"]
-        dependent = reverse(TEMP / "base", names) | reverse(TEMP / "candidate", names)
-        if names and len(names | dependent) <= 12:
-            targets = sorted(names) + sorted(dependent)
-            source_plan(identity, targets, names, tools_api["current_record"])
-    data["changes"] = changes
+        names = sorted(set(changed))
+        if names and len(names) <= 12:
+            try:
+                nix_plan(identity, names, records)
+                targets = names
+            except (KeyError, TypeError, ValueError) as error:
+                print(f"Isolated checks skipped: {error}")
     (TEMP / "inspection.json").write_text(json.dumps(data))
     emit(changed=changed, targets=targets)
 
 
-def build(request, targets, from_source):
+def nix(*args):
+    return command(
+        "nix", "--extra-experimental-features", "nix-command flakes",
+        "--option", "substituters", CACHE,
+        "--option", "trusted-public-keys", CACHE_KEY,
+        "--option", "require-sigs", "true",
+        "--option", "allow-import-from-derivation", "false",
+        *args, capture_output=True, text=True,
+    ).stdout
+
+
+def resolve(build):
+    attribute = ".".join(json.dumps(name) for name in build["nix_attribute"])
+    system = json.dumps(build["nix_system"])
+    flake = f"github:NixOS/nixpkgs/{build['nixpkgs_rev']}"
+    paths = {}
+    for output in build["outputs"]:
+        path = json.loads(nix(
+            "eval", "--json",
+            f"{flake}#legacyPackages.{system}.{attribute}.{json.dumps(output)}.outPath",
+        ))
+        if not isinstance(path, str) or not STORE_PATH.fullmatch(path):
+            raise ValueError(f"Invalid store path for {attribute}.{output}")
+        paths[output] = path
+    nix("build", "--no-link", "--max-jobs", "0", *paths.values())
+    return paths
+
+
+def build(request, targets):
     manifest = json.loads((VERIFIED / "manifest.json").read_text())
     identity = manifest["identity"]
     expected = {key: request[key] for key in IDENTITY if key in request}
     expected["policy_digest"] = hashlib.sha256(POLICY.read_bytes()).hexdigest()
     if any(identity[key] != value for key, value in expected.items()):
-        raise ValueError("Verified source artifact identity mismatch")
-    if not set(targets) <= set(from_source) == set(manifest["targets"]):
-        raise ValueError("Build targets are outside the verified source plan")
-    public_key = os.environ["VUG_CACHE_PUBLIC_KEY"]
-    if not re.fullmatch(r"[0-9a-f]{64}", public_key):
-        raise ValueError("Expected a trusted binary cache public key")
-    cache_options = ["--binary-cache", CACHE_URL, "--trusted-key", public_key]
-    for package in from_source:
-        if not PACKAGE.fullmatch(package):
-            raise ValueError("Invalid source build package name")
-        cache_options.extend(["--build-from-source", package])
-    root = VERIFIED / "candidate"
-    seed_bytes(root)
-    api = tools()
-    namespace = api["build"].__globals__
-
-    def build_and_read(name, data, log):
-        version, entry = api["current_record"](package_dir(root, name))
-        tests = entry.get("check", {})
-        if tests.get("enabled") is not True or tests.get("skip", []):
-            raise ValueError("Required tests are disabled or skipped")
-        with log.open("wb") as stderr:
-            result = subprocess.run(
-                [VUG, "package", "build-package", "--root", root, "--name", name,
-                 "--package-version", version, "--jobs", "3", "--data-dir", data,
-                 "--source-cache-dir", SOURCES, *cache_options],
-                stdout=subprocess.DEVNULL, stderr=stderr,
-            )
-        if result.returncode:
-            raise ValueError(f"Package build exited with status {result.returncode}")
-        with log.open("rb") as output:
-            hits = sum(line.startswith(b"substituting /vug/store/") for line in output)
-        print(f"{name}: {hits} signed cache substitutions", flush=True)
-        manifest = data / "index-outputs" / name / version
-        if manifest.is_file():
-            return {key: row["id"] for key, row in json.loads(manifest.read_text())["outputs"].items()}
-        return {"out": (data / "index" / name / version).read_text().split()[1]}
-
-    namespace["build_package"] = build_and_read
-    os.environ["PACKAGES"] = json.dumps(targets)
-    status = api["build"]()
-    emit(ids=json.loads((TEMP / "package-results/ids.json").read_text()))
+        raise ValueError("Verified plan identity mismatch")
+    if not set(targets) <= set(manifest["targets"]):
+        raise ValueError("Build targets are outside the verified plan")
+    ids = {}
+    status = 0
+    for name in targets:
+        try:
+            outputs = {
+                path: resolve(nix_output(path, build))
+                for path, build in sorted(manifest["records"][name].items())
+            }
+        except (subprocess.CalledProcessError, ValueError) as error:
+            print(f"{name}: {error}", getattr(error, "stderr", "") or "", file=sys.stderr)
+            status = 1
+            continue
+        ids[name] = hashlib.sha256(json.dumps(outputs, sort_keys=True).encode()).hexdigest()
+        print(f"{name}: {sum(len(paths) for paths in outputs.values())} signed cache outputs", flush=True)
+    emit(ids=ids)
     if status:
         sys.exit(status)
 
@@ -353,10 +309,13 @@ def report():
         for check, status in statuses.items():
             data["results"].append(record(check, name, data["identity"], status))
             print(f"Check {check} / {name} / {status}")
-    verdict = decide(data)
-    print(f"Decision / {verdict['Decision']}")
-    emit(decision=verdict["Decision"])
-    if not json.loads(os.environ["CANDIDATE"]).get("id") and verdict["Decision"] != "auto_merge":
+    if any(row["check"] == 1 and row["status"] == "failed" for row in data["results"]):
+        decision = "reject"
+    else:
+        decision = decide(data)["Decision"]
+    print(f"Decision / {decision}")
+    emit(decision=decision)
+    if not json.loads(os.environ["CANDIDATE"]).get("id") and decision != "auto_merge":
         sys.exit(1)
 
 
@@ -366,8 +325,7 @@ if __name__ == "__main__":
         case "inspect":
             inspect(candidate)
         case "build":
-            build(candidate, json.loads(os.environ["PACKAGES"]),
-                  json.loads(os.environ["BUILD_FROM_SOURCE"]))
+            build(candidate, json.loads(os.environ["PACKAGES"]))
         case "report":
             report()
         case _:
