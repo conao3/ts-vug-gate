@@ -11,7 +11,7 @@ permissions:
   contents: read
 env:
   CANDIDATE: ${{ inputs.candidate }}
-  VUG: github:conao3/rust-vug/d1c2bc23a65e74b69194eb0df99a8f1437174cfe
+  VUG: github:conao3/rust-vug/3df8fce07304047353930387836620c79207f4e0
 jobs:
   inspect:
     runs-on: ubuntu-26.04
