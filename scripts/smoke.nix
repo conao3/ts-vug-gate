@@ -1,5 +1,6 @@
-# Runs every executable of the realised outputs inside the Nix build sandbox.
-# The request is JSON data: store paths and the nixpkgs revision for the tools.
+# Runs the given entry points of the realised outputs inside the Nix build sandbox.
+# The request is JSON data: store paths, the bin/ and libexec/ entry points that
+# scripts/inspect.py enumerated and the nixpkgs revision for the tools.
 {
   request,
   nixpkgs ? null,
@@ -23,33 +24,30 @@ in
 pkgs.runCommand "vug-smoke"
   {
     roots = map builtins.storePath r.paths;
-    nativeBuildInputs = [
-      pkgs.coreutils
-      pkgs.findutils
-    ];
+    executables = pkgs.lib.concatMapStrings (path: path + "\n") r.executables;
+    passAsFile = [ "executables" ];
+    nativeBuildInputs = [ pkgs.coreutils ];
   }
   ''
     set -u
     export HOME=$TMPDIR
     failed=0
     count=0
-    for root in $roots; do
-      for directory in "$root/bin" "$root/libexec"; do
-        [ -d "$directory" ] || continue
-        while IFS= read -r -d "" exe; do
-          [ -f "$exe" ] && [ -x "$exe" ] || continue
-          case "$exe" in *.so | *.so.*) continue ;; esac
-          count=$((count + 1))
-          status=0
-          timeout 20 "$exe" --version </dev/null >stdout 2>stderr || status=$?
-          if [ "$status" -eq 124 ] || [ "$status" -eq 126 ] || [ "$status" -eq 127 ] \
-            || [ "$status" -ge 128 ] || grep -q 'error while loading shared libraries' stderr; then
-            echo "$exe: exit $status: $(head -c 300 stderr)" >&2
-            failed=1
-          fi
-        done < <(find "$directory" -mindepth 1 \( -type f -o -type l \) -print0 | sort -z)
-      done
-    done
+    while IFS= read -r exe; do
+      if ! [ -f "$exe" ] || ! [ -x "$exe" ]; then
+        echo "$exe: not an executable file" >&2
+        failed=1
+        continue
+      fi
+      count=$((count + 1))
+      status=0
+      timeout 20 "$exe" --version </dev/null >stdout 2>stderr || status=$?
+      if [ "$status" -eq 124 ] || [ "$status" -eq 126 ] || [ "$status" -eq 127 ] \
+        || [ "$status" -ge 128 ] || grep -q 'error while loading shared libraries' stderr; then
+        echo "$exe: exit $status: $(head -c 300 stderr)" >&2
+        failed=1
+      fi
+    done <"$executablesPath"
     [ "$failed" -eq 0 ] || exit 1
     echo "$count" >$out
   ''

@@ -235,7 +235,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file)}),
                 mock.patch.object(module, "nix", side_effect=fake_nix),
                 mock.patch.object(module, "dump_hash", return_value=nar),
-                mock.patch.object(module, "abi", return_value=[]),
+                mock.patch.object(module, "abi", return_value=([], ["/x/bin/hello"])),
                 mock.patch.object(module, "smoke", return_value=1) as smoke,
             ):
                 module.build(
@@ -254,11 +254,12 @@ class InspectStarlarkTest(unittest.TestCase):
                     "records": {"packages/he/hello/versions/2.12.2.star": {"out": fake_path}},
                     "nar": {fake_path: nar},
                     "executed": 1,
-                    "wired": [],
+                    "drvs": {},
+                    "wired": {},
                     "rebuilt": False,
                 },
             )
-            self.assertEqual(smoke.call_args.args[1], [fake_path])
+            self.assertEqual(smoke.call_args.args[1:], ([fake_path], ["/x/bin/hello"]))
             self.assertEqual(calls[0][0], "eval")
             self.assertEqual(calls[1], ("build", "--no-link", "--max-jobs", "0", fake_path))
 
@@ -266,7 +267,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file)}),
                 mock.patch.object(module, "nix", side_effect=fake_nix),
                 mock.patch.object(module, "dump_hash", return_value="sha256-" + "B" * 43 + "="),
-                mock.patch.object(module, "abi", return_value=[]),
+                mock.patch.object(module, "abi", return_value=([], ["/x/bin/hello"])),
                 mock.patch.object(module, "smoke", return_value=1),
             ):
                 module.build({"base_sha": PINNED}, ["hello"])
@@ -278,7 +279,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file)}),
                 mock.patch.object(module, "nix", side_effect=fake_nix),
                 mock.patch.object(module, "dump_hash", return_value=nar),
-                mock.patch.object(module, "abi", return_value=["libfoo.so.1 is not found"]),
+                mock.patch.object(module, "abi", return_value=(["libfoo.so.1 is not found"], [])),
             ):
                 module.build({"base_sha": PINNED}, ["hello"])
             failed = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
@@ -289,7 +290,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file)}),
                 mock.patch.object(module, "nix", side_effect=fake_nix),
                 mock.patch.object(module, "dump_hash", return_value=nar),
-                mock.patch.object(module, "abi", return_value=[]),
+                mock.patch.object(module, "abi", return_value=([], ["/x/bin/hello"])),
                 mock.patch.object(module, "smoke", side_effect=smoke_failure),
             ):
                 module.build({"base_sha": PINNED}, ["hello"])
@@ -301,7 +302,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file), "REBUILD": "1"}),
                 mock.patch.object(module, "nix", side_effect=fake_nix),
                 mock.patch.object(module, "dump_hash", return_value=nar),
-                mock.patch.object(module, "abi", return_value=[]),
+                mock.patch.object(module, "abi", return_value=([], ["/x/bin/hello"])),
                 mock.patch.object(module, "smoke", return_value=1),
             ):
                 module.build({"base_sha": PINNED}, ["hello"])
@@ -311,15 +312,17 @@ class InspectStarlarkTest(unittest.TestCase):
                            f"{fake_drv}^out"), calls)
 
 
-def elf_bytes(interp=None, needed=(), runpath=None, soname=None):
+def elf_bytes(interp=None, needed=(), runpath=None, soname=None, rpath=None):
     strings = b"\0"
-    offsets = {}
-    for value in [*needed, runpath, soname]:
+    offsets = {"": 0}
+    for value in [*needed, runpath, soname, rpath]:
         if value and value not in offsets:
             offsets[value] = len(strings)
             strings += value.encode() + b"\0"
     dynamic = [(1, offsets[name]) for name in needed]
-    if runpath:
+    if rpath is not None:
+        dynamic.append((15, offsets[rpath]))
+    if runpath is not None:
         dynamic.append((29, offsets[runpath]))
     if soname:
         dynamic.append((14, offsets[soname]))
@@ -359,6 +362,85 @@ class IsolatedChecksTest(unittest.TestCase):
         path.write_bytes(data)
         return path
 
+    def abi(self, outputs, closure):
+        return self.module.abi(outputs, closure)[0]
+
+    def libraries(self):
+        glibc, zlib = self.store / "glibc", self.store / "zlib"
+        loader = self.write(glibc / "lib/ld.so", elf_bytes(soname="ld.so"))
+        self.write(glibc / "lib/libc.so.6", elf_bytes(soname="libc.so.6"))
+        self.write(zlib / "lib/libz.so.1", elf_bytes(needed=["libc.so.6"], runpath=f"{glibc}/lib",
+                                                     soname="libz.so.1"))
+        return glibc, zlib, loader
+
+    def test_empty_runpath_disables_rpath(self):
+        glibc, zlib, loader = self.libraries()
+        app = self.store / "app"
+        closure = {str(glibc), str(zlib), str(app)}
+        rpath = f"{zlib}/lib:{glibc}/lib"
+        self.write(app / "bin/old", elf_bytes(str(loader), ["libz.so.1", "libc.so.6"], rpath=rpath))
+        self.assertIsNone(self.module.elf(str(app / "bin/old"))["runpath"])
+        self.assertEqual(self.abi([str(app)], closure), [])
+        self.write(app / "bin/old", elf_bytes(str(loader), ["libz.so.1", "libc.so.6"], runpath="",
+                                              rpath=rpath))
+        self.assertEqual(self.module.elf(str(app / "bin/old"))["runpath"], [])
+        problems = self.abi([str(app)], closure)
+        self.assertTrue(any("libz.so.1 needed by" in problem for problem in problems), problems)
+
+    def test_entry_points_follow_symlinks_inside_the_closure(self):
+        glibc, zlib, loader = self.libraries()
+        app, tool = self.store / "app", self.store / "tool"
+        closure = {str(glibc), str(zlib), str(app), str(tool)}
+        good = elf_bytes(str(loader), ["libz.so.1", "libc.so.6"], f"{zlib}/lib:{glibc}/lib")
+        broken = elf_bytes(str(loader), ["libmissing.so"], f"{glibc}/lib")
+        self.write(tool / "bin/real", good).chmod(0o755)
+        self.write(tool / "libexec/helpers/broken", broken).chmod(0o755)
+        (app / "bin").mkdir(parents=True)
+        (app / "bin/link").symlink_to(tool / "bin/real")
+        (app / "bin/loop").symlink_to(app / "bin")
+        (app / "libexec").symlink_to(tool / "libexec")
+        problems, executables = self.module.abi([str(app)], closure)
+        self.assertEqual(executables, [str(app / "bin/link"), str(app / "libexec/helpers/broken")])
+        self.assertTrue(any("libmissing.so needed by" in problem for problem in problems), problems)
+        self.assertTrue(all("loop" not in problem for problem in problems), problems)
+
+        (tool / "libexec/helpers/broken").unlink()
+        self.assertEqual(self.module.abi([str(app)], closure), ([], [str(app / "bin/link")]))
+        problems, _ = self.module.abi([str(app)], closure - {str(tool)})
+        self.assertTrue(any("resolves outside the closure" in problem for problem in problems), problems)
+        (app / "bin/dangling").symlink_to(tool / "bin/absent")
+        problems, _ = self.module.abi([str(app)], closure)
+        self.assertTrue(any("dangling or cyclic symlink" in problem for problem in problems), problems)
+        (app / "bin/dangling").unlink()
+        (app / "bin/cycle").symlink_to(app / "bin/cycle")
+        problems, _ = self.module.abi([str(app)], closure)
+        self.assertTrue(any("dangling or cyclic symlink" in problem for problem in problems), problems)
+
+    def test_interpreter_must_be_an_elf_object(self):
+        glibc, zlib, _ = self.libraries()
+        app = self.store / "app"
+        fake = self.write(glibc / "lib/ld-fake.so", b"#!/bin/sh\n")
+        self.write(app / "bin/tool", elf_bytes(str(fake), ["libc.so.6"], f"{glibc}/lib"))
+        problems = self.abi([str(app)], {str(glibc), str(zlib), str(app)})
+        self.assertTrue(any("is not an ELF object" in problem for problem in problems), problems)
+
+    def test_smoke_runs_exactly_the_enumerated_entry_points(self):
+        build = {"nixpkgs_rev": PINNED, "nix_system": "x86_64-linux"}
+        paths = [str(self.store / "hello")]
+        with mock.patch.object(self.module, "nix", side_effect=AssertionError("nix ran")):
+            self.assertEqual(self.module.smoke(build, paths, []), 0)
+            with self.assertRaisesRegex(ValueError, "newlines"):
+                self.module.smoke(build, paths, [paths[0] + "/bin/a\nb"])
+        count = self.write(self.root / "count", b"1\n")
+        drv = str(self.store / "vug-smoke")
+        replies = [json.dumps(drv), json.dumps([{"outputs": {"out": str(count)}}])]
+        with mock.patch.object(self.module, "nix", side_effect=replies) as nix:
+            with self.assertRaisesRegex(ValueError, "executed 1 of 2"):
+                self.module.smoke(build, paths, [paths[0] + "/bin/a", paths[0] + "/bin/b"])
+        request = json.loads(nix.call_args_list[0].args[nix.call_args_list[0].args.index("request") + 1])
+        self.assertEqual(request["executables"], [paths[0] + "/bin/a", paths[0] + "/bin/b"])
+        self.assertNotIn("find", (Path(self.module.__file__).parent / "smoke.nix").read_text())
+
     def test_elf_reader(self):
         binary = self.write(
             self.root / "a.out",
@@ -388,14 +470,14 @@ class IsolatedChecksTest(unittest.TestCase):
         closure = {str(path) for path in (glibc, zlib, other, app)}
         good = elf_bytes(str(loader), ["libz.so.1", "libc.so.6"], f"{zlib}/lib:{glibc}/lib")
         self.write(app / "bin/good", good)
-        self.assertEqual(self.module.abi([str(app)], closure), [])
+        self.assertEqual(self.abi([str(app)], closure), [])
 
-        problems = self.module.abi([str(app)], closure - {str(zlib)})
+        problems = self.abi([str(app)], closure - {str(zlib)})
         self.assertTrue(any("outside the closure" in problem for problem in problems))
 
         self.write(app / "bin/missing", elf_bytes(str(loader), ["libmissing.so"], f"{glibc}/lib"))
         self.assertTrue(
-            any("libmissing.so needed by" in problem for problem in self.module.abi([str(app)], closure))
+            any("libmissing.so needed by" in problem for problem in self.abi([str(app)], closure))
         )
         (app / "bin/missing").unlink()
 
@@ -403,12 +485,12 @@ class IsolatedChecksTest(unittest.TestCase):
             app / "bin/split",
             elf_bytes(str(loader), ["libz.so.1", "libpng.so"], f"{zlib}/lib:{other}/lib:{glibc}/lib"),
         )
-        problems = self.module.abi([str(app)], closure)
+        problems = self.abi([str(app)], closure)
         self.assertTrue(any("libz.so.1 has two realisations" in problem for problem in problems))
         (app / "bin/split").unlink()
 
         self.write(app / "bin/host", elf_bytes("/lib64/ld-linux-x86-64.so.2", ["libc.so.6"], "/usr/lib"))
-        problems = self.module.abi([str(app)], closure)
+        problems = self.abi([str(app)], closure)
         self.assertTrue(any("/usr/lib is outside the closure" in problem for problem in problems))
         self.assertTrue(any("interpreter /lib64" in problem for problem in problems))
 
@@ -479,7 +561,7 @@ class IsolatedChecksTest(unittest.TestCase):
 
     def test_isolated_check_statuses(self):
         row = {"status": "passed", "records": {"r": {"out": "/p"}}, "nar": {"/p": "sha256-x"},
-               "executed": 1, "wired": [], "rebuilt": False}
+               "executed": 1, "drvs": {}, "wired": {}, "rebuilt": False}
         again = row | {"rebuilt": True}
         failed = {"status": "failed", "reason": "cache miss"}
         isolated = self.module.isolated
@@ -496,11 +578,26 @@ class IsolatedChecksTest(unittest.TestCase):
         unexecuted = {k: v for k, v in row.items() if k != "executed"}
         self.assertEqual(isolated("a", {"a": unexecuted}, {"a": again}, {})[6], "incomplete")
         # A dependant of a changed overlay must be built against the candidate overlay.
-        stale = row | {"wired": []}
-        wired = row | {"wired": ["a"]}
-        self.assertEqual(isolated("a", {"a": row, "b": stale}, {"a": again}, {"a": ["b"]}, ["a"])[7],
-                         "incomplete")
-        self.assertEqual(isolated("a", {"a": row, "b": wired}, {"a": again}, {"a": ["b"]}, ["a"])[7],
+        drv = "/nix/store/" + "d" * 32 + "-a.drv"
+        other = "/nix/store/" + "e" * 32 + "-a.drv"
+        checked = row | {"drvs": {"x.star": drv, "y.star": other}}
+        expected = {"a": ["x.star"]}
+        stale = row | {"wired": {}}
+        wired = row | {"wired": {"x.star": drv}}
+        drifted = row | {"wired": {"x.star": other}}
+        self.assertEqual(isolated("a", {"a": checked, "b": stale}, {"a": again}, {"a": ["b"]}, expected)[7],
+                         "failed")
+        self.assertEqual(isolated("a", {"a": checked, "b": wired}, {"a": again}, {"a": ["b"]}, expected)[7],
+                         "passed")
+        # The dependant must reach the derivation the candidate itself was checked as.
+        self.assertEqual(isolated("a", {"a": checked, "b": drifted}, {"a": again}, {"a": ["b"]}, expected)[7],
+                         "failed")
+        # Two changed records of one package are proven one derivation at a time.
+        both = {"a": ["x.star", "y.star"]}
+        self.assertEqual(isolated("a", {"a": checked, "b": wired}, {"a": again}, {"a": ["b"]}, both)[7],
+                         "failed")
+        complete = row | {"wired": {"x.star": drv, "y.star": other}}
+        self.assertEqual(isolated("a", {"a": checked, "b": complete}, {"a": again}, {"a": ["b"]}, both)[7],
                          "passed")
 
     def overlay_build(self, url="https://ftp.gnu.org/gnu/hello/hello-2.12.2.tar.gz"):
@@ -548,16 +645,18 @@ class IsolatedChecksTest(unittest.TestCase):
             mock.patch.object(self.module, "STORE_PATH", store),
             mock.patch.object(self.module, "command", return_value=requisites) as command,
         ):
-            paths, wired = self.module.resolve(dependant, [build | {"package": "hello"}], rebuild=True)
-            self.assertEqual(wired, {"hello"})
+            row = build | {"package": "hello", "record": "packages/he/hello/versions/2.12.2.star"}
+            paths, derivation, wired = self.module.resolve(dependant, [row], rebuild=True)
+            self.assertEqual(derivation, "/nix/store/" + "a" * 32 + "-curl.drv")
+            self.assertEqual(wired, {"packages/he/hello/versions/2.12.2.star": hello})
             command.assert_called_once_with("nix-store", "--query", "--requisites",
                                             "/nix/store/" + "a" * 32 + "-curl.drv",
                                             capture_output=True, text=True)
             requisites.stdout = "/nix/store/" + "d" * 32 + "-other.drv\n"
             first = list(calls)
             calls.clear()
-            _, unwired = self.module.resolve(dependant, [build | {"package": "hello"}])
-            self.assertEqual(unwired, set())
+            _, _, unwired = self.module.resolve(dependant, [row])
+            self.assertEqual(unwired, {})
         self.assertEqual(paths, {"bin": "/nix/store/" + "b" * 32 + "-curl-bin"})
         evaluate, realise, rebuild = first
         self.assertEqual(json.loads(evaluate[0][-2])["nixpkgs_hash"],
@@ -660,6 +759,38 @@ TEXT = 'load("//lib/string.star", "s")'
         self.assertIsNone(self.module.loads(self.write(self.root / "b.star", b"load(NAME, 'x')\n")))
         self.assertIsNone(self.module.loads(self.write(self.root / "c.star", b"load(\n")))
 
+    def test_load_paths_match_rust_vug(self):
+        target = self.module.load_target
+        record = "packages/he/hello/versions/1.star"
+        self.assertEqual(target(record, "//lib/release.star"), "lib/release.star")
+        self.assertEqual(target(record, "./helper.star"), "packages/he/hello/versions/helper.star")
+        self.assertEqual(target(record, "helper.star"), "packages/he/hello/versions/helper.star")
+        self.assertEqual(target("lib/a.star", "b.star"), "lib/b.star")
+        for bad in ("//lib/sub/x.star", "//lib/../x.star", "//lib/x.txt", "//packages/he/hello/x.star",
+                    "/abs.star", "../up.star", "a/../b.star", "a//b.star", "./.", ":x.star", "a\\b.star",
+                    "a\nb.star", "a\rb.star", "a\0b.star", "x.bzl", "//lib/"):
+            self.assertIsNone(target(record, bad), bad)
+        self.assertIsNone(target("lib/a.star", "sub/b.star"))
+        root = self.root / "loads"
+        self.write(root / "lib/release.star", b"")
+        self.write(root / "packages/he/hello/versions/1.star", b"load('../../../../lib/release.star', 's')\n")
+        self.write(root / "packages/gr/grep/versions/1.star", b"load('//lib/release.star', 's')\n")
+        self.write(root / "packages/se/sed/versions/1.star", b"X = 1\n")
+        self.assertEqual(self.module.lib_importers([{"path": "lib/other.star"}], [root]), {"hello"})
+
+    def test_failed_base_evaluation_fails_closed(self):
+        module = self.module
+        request = {"repo": "conao3/vug-packages", "base_sha": "a" * 40, "head_sha": "b" * 40}
+        with (
+            mock.patch.object(module, "command"),
+            mock.patch.object(module, "git", return_value="c" * 40),
+            mock.patch.object(module, "tree", return_value={}),
+            mock.patch.object(module, "materialize"),
+            mock.patch.object(module, "check_tree", side_effect=[(1, {}), (0, {})]),
+        ):
+            with self.assertRaisesRegex(ValueError, "base tree does not evaluate"):
+                module.prepare(request)
+
     def test_unparseable_starlark_imports_every_changed_lib(self):
         candidate = self.root / "candidate"
         self.write(candidate / "lib/release.star", b"def source(): pass\n")
@@ -689,7 +820,8 @@ TEXT = 'load("//lib/string.star", "s")'
             with self.assertRaisesRegex(ValueError, "not pinned"):
                 self.module.resolve(build | {"kind": "nix-output"})
             with self.assertRaisesRegex(ValueError, "not pinned"):
-                self.module.smoke(build, ["/nix/store/" + "a" * 32 + "-hello"])
+                self.module.smoke(build, ["/nix/store/" + "a" * 32 + "-hello"],
+                                  ["/nix/store/" + "a" * 32 + "-hello/bin/hello"])
             nix.assert_not_called()
         self.assertEqual(self.module.nix_output("packages/he/hello/versions/1.star",
                                                 build | {"nixpkgs_rev": PINNED})["nixpkgs_rev"], PINNED)
@@ -761,6 +893,23 @@ in make [ ]
         plain, _ = evaluate(["python3Packages", "foo"], [])
         self.assertNotIn(plain["drvPath"], closure)
 
+        # Two changed records of one package with distinct attributes, only one of which curl uses.
+        first = zlib | {"package": "zlib", "record": "packages/zl/zlib/versions/9.star"}
+        second = zlib | {"nix_attribute": ["sed"], "package": "zlib",
+                         "record": "packages/zl/zlib/versions/9-sed.star"}
+        curl, closure = evaluate(["curl"], [first, second])
+        drvs = dict(zip([first["record"], second["record"]], curl["overlayDrvPaths"]))
+        wired = {record: drv for record, drv in drvs.items() if drv in closure}
+        self.assertEqual(list(wired), [first["record"]])
+        row = {"status": "passed", "records": {}, "nar": {}, "executed": 1, "rebuilt": True}
+        primary = {"zlib": row | {"drvs": drvs, "wired": {}}, "curl": row | {"drvs": {}, "wired": wired}}
+        expected = {"zlib": [first["record"], second["record"]]}
+        self.assertEqual(self.module.isolated("zlib", primary, primary, {"zlib": ["curl"]}, expected)[7],
+                         "failed")
+        primary["curl"]["wired"] = drvs
+        self.assertEqual(self.module.isolated("zlib", primary, primary, {"zlib": ["curl"]}, expected)[7],
+                         "passed")
+
     @unittest.skipUnless(shutil.which("sh"), "needs sh")
     def test_dump_hash_drains_stderr(self):
         script = self.write(self.root / "bin" / "nix-store",
@@ -790,7 +939,7 @@ in make [ ]
         with self.assertRaisesRegex(ValueError, "unparseable ELF"):
             self.module.elf(str(broken))
         self.assertIsNone(self.module.elf(str(self.write(self.root / "out" / "bin" / "script", b"#!/bin/sh\n"))))
-        problems = self.module.abi([str(self.root / "out")], set())
+        problems = self.abi([str(self.root / "out")], set())
         self.assertTrue(any("unparseable ELF" in problem for problem in problems), problems)
 
 

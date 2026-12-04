@@ -74,6 +74,7 @@ const APPROVAL_POLL = 5 * POLL
 const ATTEMPT_RETRY = 10 * TICK
 const ATTEMPT_SETTLE = 2 * POLL
 const ATTEMPT_FAILURES = 5
+const DISPATCH_EXPIRY = 15 * POLL
 const haltedNotice = {
   status: "completed",
   success: false,
@@ -449,7 +450,14 @@ export class MergeQueue extends DurableObject<Env> {
     active.run = run
     active.poll = Date.now() + POLL
     this.save(entry)
-    if (run === undefined) return
+    if (run === undefined) {
+      // GitHub accepted the dispatch ambiguously but never created a run; release the slot.
+      if (Date.now() - (active.attempted ?? 0) < DISPATCH_EXPIRY) return
+      console.log(JSON.stringify({ event: "dispatch_expired", pr: entry.pr, job: active.job.id }))
+      if (outdated) return this.finish({ ...entry, active: undefined })
+      this.save({ ...entry, phase: "waiting", active: undefined, dirty: true })
+      return
+    }
     const info = await this.github.readRun(run)
     if (info.status !== "completed") {
       if ((outdated || info.head_sha !== this.env.MANAGEMENT_SHA) && !active.cancelled) {
