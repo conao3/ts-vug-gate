@@ -550,7 +550,7 @@ def smoke(build, paths):
     if not isinstance(derivation, str) or not STORE_PATH.fullmatch(derivation):
         raise ValueError("Invalid smoke derivation")
     out = json.loads(nix("build", "--no-link", "--json", "--max-jobs", "auto",
-                         "--option", "substitute", "false", f"{derivation}^out", builds=True))
+                         f"{derivation}^out", builds=True))
     return int(Path(out[0]["outputs"]["out"]).read_text().strip())
 
 

@@ -19,7 +19,7 @@ let
 in
 pkgs.runCommand "vug-smoke"
   {
-    outputs = map builtins.storePath r.paths;
+    roots = map builtins.storePath r.paths;
     nativeBuildInputs = [ pkgs.coreutils ];
   }
   ''
@@ -27,7 +27,7 @@ pkgs.runCommand "vug-smoke"
     export HOME=$TMPDIR
     failed=0
     count=0
-    for root in $outputs; do
+    for root in $roots; do
       [ -d "$root/bin" ] || continue
       for exe in "$root"/bin/*; do
         [ -f "$exe" ] && [ -x "$exe" ] || continue
