@@ -424,6 +424,54 @@ class IsolatedChecksTest(unittest.TestCase):
         problems = self.abi([str(app)], {str(glibc), str(zlib), str(app)})
         self.assertTrue(any("is not an ELF object" in problem for problem in problems), problems)
 
+    def test_shared_object_alias_does_not_hide_executable_entry_point(self):
+        glibc, _, loader = self.libraries()
+        app, dependency = self.store / "app", self.store / "dependency"
+        binary = self.write(dependency / "bin/tool", elf_bytes(str(loader), ["libmissing.so"]))
+        binary.chmod(0o755)
+        (app / "bin").mkdir(parents=True)
+        tool = app / "bin/tool"
+        tool.symlink_to(binary)
+        (app / "bin/a.so").symlink_to("tool")
+        outputs = [str(app)]
+        closure = {str(app), str(dependency), str(glibc)}
+        self.assertEqual(self.module.entry_points(outputs, closure), ([(str(tool), str(binary))], []))
+        problems, executables = self.module.abi(outputs, closure)
+        self.assertEqual(executables, [str(tool)])
+        self.assertTrue(any(problem.startswith(f"{tool}: libmissing.so needed by")
+                            for problem in problems), problems)
+
+    def test_interp_segment_outside_file_fails_abi_check(self):
+        app = self.store / "app"
+        data = bytearray(elf_bytes("/lib/ld.so"))
+        interp_filesz = 64 + 2 * 56 + 32
+        struct.pack_into("<Q", data, interp_filesz, len(data))
+        binary = self.write(app / "bin/tool", data)
+        with self.assertRaisesRegex(ValueError, "PT_INTERP segment extends beyond the file"):
+            self.module.elf(binary)
+        self.assertRegex(self.abi([str(app)], {str(app)})[0],
+                         "unparseable ELF object.*PT_INTERP segment extends beyond the file")
+
+    def test_unterminated_interp_segment_fails_abi_check(self):
+        app = self.store / "app"
+        interp = "/lib/ld.so"
+        data = bytearray(elf_bytes(interp))
+        interp_filesz = 64 + 2 * 56 + 32
+        struct.pack_into("<Q", data, interp_filesz, len(interp))
+        binary = self.write(app / "bin/tool", data)
+        with self.assertRaisesRegex(ValueError, "PT_INTERP string is not NUL-terminated"):
+            self.module.elf(binary)
+        self.assertRegex(self.abi([str(app)], {str(app)})[0],
+                         "unparseable ELF object.*PT_INTERP string is not NUL-terminated")
+
+    def test_empty_interp_string_fails_abi_check(self):
+        app = self.store / "app"
+        data = bytearray(elf_bytes("/lib/ld.so"))
+        data[64 + 3 * 56] = 0
+        self.write(app / "bin/tool", data)
+        self.assertRegex(self.abi([str(app)], {str(app)})[0],
+                         "unparseable ELF object.*PT_INTERP string is empty")
+
     def test_smoke_runs_exactly_the_enumerated_entry_points(self):
         build = {"nixpkgs_rev": PINNED, "nix_system": "x86_64-linux"}
         paths = [str(self.store / "hello")]
@@ -791,6 +839,27 @@ TEXT = 'load("//lib/string.star", "s")'
             with self.assertRaisesRegex(ValueError, "base tree does not evaluate"):
                 module.prepare(request)
 
+    def test_invalid_successful_base_evaluation_fails_closed(self):
+        module = self.module
+        request = {"repo": "example/packages", "base_sha": "a" * 40, "head_sha": "b" * 40}
+        for stdout, error in (
+            (b"not JSON", "invalid JSON"),
+            (b"{}", "expected a Records object"),
+            (b'{"Records": []}', "expected a Records object"),
+        ):
+            with (
+                self.subTest(stdout=stdout),
+                mock.patch.object(module, "command"),
+                mock.patch.object(module, "git", return_value="c" * 40),
+                mock.patch.object(module, "tree", return_value={}),
+                mock.patch.object(module, "materialize"),
+                mock.patch.object(module.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 0, stdout)) as run,
+            ):
+                with self.assertRaisesRegex(ValueError, f"base tree evaluation.*{error}"):
+                    module.prepare(request)
+                run.assert_called_once()
+
     def test_unparseable_starlark_imports_every_changed_lib(self):
         candidate = self.root / "candidate"
         self.write(candidate / "lib/release.star", b"def source(): pass\n")
@@ -855,6 +924,10 @@ let
     overrideAttrs = f: mk name (attrs // { marker = (f attrs).version; });
   };
   fix = f: let x = f x; in x;
+  makeScope = packages: fix (self: packages self // {
+    overrideScope = overlay: makeScope (sfinal: let sprev = packages sfinal; in
+      sprev // overlay sfinal sprev);
+  });
   make = overlays: fix (final: builtins.foldl' (acc: o: acc // o final acc) (top final) overlays);
   top = final: {
     inherit lib;
@@ -863,6 +936,10 @@ let
     curl = mk "curl" { zlib = final.zlib; };
     sed = mk "sed" { };
     python3Packages = { foo = mk "foo" { }; bar = mk "bar" { dep = final.python3Packages.foo; }; };
+    scope = makeScope (self: {
+      leaf = mk "leaf" { };
+      sibling = mk "sibling" { dep = self.leaf; };
+    });
     appendOverlays = make;
   };
 in make [ ]
@@ -892,6 +969,12 @@ in make [ ]
         self.assertIn(bar["overlayDrvPaths"][1], closure)
         plain, _ = evaluate(["python3Packages", "foo"], [])
         self.assertNotIn(plain["drvPath"], closure)
+
+        leaf = zlib | {"nix_attribute": ["scope", "leaf"]}
+        sibling, closure = evaluate(["scope", "sibling"], [leaf])
+        self.assertIn(sibling["overlayDrvPaths"][0], closure)
+        original_leaf, _ = evaluate(["scope", "leaf"], [])
+        self.assertNotIn(original_leaf["drvPath"], closure)
 
         # Two changed records of one package with distinct attributes, only one of which curl uses.
         first = zlib | {"package": "zlib", "record": "packages/zl/zlib/versions/9.star"}

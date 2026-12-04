@@ -87,11 +87,15 @@ def check_tree(root):
         [VUG, "record", "check-tree", "--root", root, "--evaluated"],
         stdout=subprocess.PIPE,
     )
+    if result.returncode != 0:
+        return result.returncode, {}
     try:
         report = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        report = {}
-    return result.returncode, report.get("Records", {}) if result.returncode == 0 else {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise ValueError(f"The {root.name} tree evaluation returned invalid JSON") from error
+    if not isinstance(report, dict) or not isinstance(report.get("Records"), dict):
+        raise ValueError(f"The {root.name} tree evaluation returned an invalid report: expected a Records object")
+    return result.returncode, report["Records"]
 
 
 def side(path, entry, records):
@@ -735,7 +739,15 @@ def parse_elf(path):
         info = dict(interp=None, needed=[], soname=None, rpath=[], runpath=None)
         for kind, offset, _, size in segments:
             if kind == PT_INTERP:
-                info["interp"] = data[offset:offset + size].split(b"\0", 1)[0].decode()
+                end = offset + size
+                if end > len(data):
+                    raise ValueError("PT_INTERP segment extends beyond the file")
+                terminator = data.find(b"\0", offset, end)
+                if terminator == -1:
+                    raise ValueError("PT_INTERP string is not NUL-terminated")
+                if terminator == offset:
+                    raise ValueError("PT_INTERP string is empty")
+                info["interp"] = data[offset:terminator].decode()
         dynamic = next((row for row in segments if row[0] == PT_DYNAMIC), None)
         if not dynamic:
             return info
@@ -850,12 +862,13 @@ def entry_points(outputs, closure):
                 continue
             if real in seen:
                 continue
-            seen.add(real)
             if os.path.isdir(real):
+                seen.add(real)
                 stack.extend(os.path.join(path, name) for name in sorted(os.listdir(real), reverse=True))
             elif not os.path.isfile(real):
                 problems.append(f"{path}: dangling or cyclic symlink")
             elif os.access(real, os.X_OK) and not re.search(r"\.so(\.|$)", os.path.basename(path)):
+                seen.add(real)
                 found.append((path, real))
     return found, problems
 

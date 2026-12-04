@@ -245,9 +245,14 @@ async function completeLatestJob(decision: Decision, review?: string) {
   return job
 }
 
-const stored = z.object({ pr: z.number(), phase: z.string(), approvalPoll: z.number().optional() })
-async function entries() {
-  return runInDurableObject(stub(), (_instance, state) =>
+const stored = z.object({
+  pr: z.number(),
+  phase: z.string(),
+  approvalPoll: z.number().optional(),
+  active: z.object({ job: dispatchSchema }).optional(),
+})
+async function entries(queue = stub()) {
+  return runInDurableObject(queue, (_instance, state) =>
     state.storage.sql
       .exec<{ entry: string }>("SELECT entry FROM queue ORDER BY pr")
       .toArray()
@@ -255,10 +260,31 @@ async function entries() {
   )
 }
 
-async function alarms(count: number) {
+async function alarms(count: number, queue = stub()) {
   for (let index = 0; index < count; index++) {
-    if (!(await runDurableObjectAlarm(stub()))) break
+    if (!(await runDurableObjectAlarm(queue))) break
   }
+}
+
+async function intake(queue: ReturnType<typeof stub>, pr: number) {
+  expect(
+    (
+      await queue.fetch("https://example.test/intake", {
+        method: "POST",
+        body: JSON.stringify({ repo: 99, pr }),
+      })
+    ).status,
+  ).toBe(202)
+}
+
+async function setAmbiguousDispatch(queue: ReturnType<typeof stub>, pr: number, age: number) {
+  await runInDurableObject(queue, (_instance, state) => {
+    state.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(json_remove(entry, '$.active.run'), '$.active.poll', 0, '$.active.attempted', ?) WHERE pr = ?",
+      Date.now() - age,
+      pr,
+    )
+  })
 }
 
 it("authenticates intake and results and preserves slots across replay, cancellation and a restart", async () => {
@@ -343,6 +369,73 @@ it("authenticates intake and results and preserves slots across replay, cancella
   expect(reopened?.id).not.toBe(completed?.id)
   expect(reopened?.status).toBe("queued")
 }, 30_000)
+
+it("requeues a synchronized replacement when its predecessor's ambiguous dispatch expires", async () => {
+  const queue = config.QUEUE.getByName("replacement-expiry")
+  const pr = 30
+  snapshots.set(pr, { author: 110, head: sha("1") })
+  await intake(queue, pr)
+  await alarms(6, queue)
+  const old = jobs.pop()?.candidate
+  expect(old).toMatchObject({ pr, head_sha: sha("1") })
+  await setAmbiguousDispatch(queue, pr, 60_000)
+
+  snapshots.set(pr, { author: 110, head: sha("2") })
+  await intake(queue, pr)
+  await alarms(4, queue)
+  expect((await entries(queue))[0]).toMatchObject({ phase: "running", active: { job: old } })
+  await setAmbiguousDispatch(queue, pr, 16 * 60_000)
+  await alarms(1, queue)
+  const [queued] = await entries(queue)
+  expect(queued?.phase).toBe("waiting")
+  expect(queued?.active).toBeUndefined()
+
+  await alarms(6, queue)
+  const replacement = jobs.at(-1)?.candidate
+  expect(replacement).toMatchObject({ pr, head_sha: sha("2") })
+  expect(replacement?.id).not.toBe(old?.id)
+})
+
+it("releases the global slot when run listing keeps failing past dispatch expiry", async () => {
+  const queue = config.QUEUE.getByName("run-list-expiry")
+  const pr = 31
+  const waiting = 32
+  snapshots.set(pr, { author: 111, head: sha("3") })
+  snapshots.set(waiting, { author: 112, head: sha("4") })
+  await intake(queue, pr)
+  await alarms(6, queue)
+  const old = jobs.pop()?.candidate
+  expect(old).toMatchObject({ pr })
+  await intake(queue, waiting)
+  await alarms(3, queue)
+  expect((await entries(queue)).map(({ phase }) => phase)).toEqual(["running", "waiting"])
+
+  let fail = true
+  let failures = 0
+  network.use(
+    http.get(`${actions}/workflows/merge-policy.yml/runs`, () => {
+      if (!fail) return undefined
+      failures++
+      return new HttpResponse(null, { status: 503 })
+    }),
+  )
+  try {
+    await setAmbiguousDispatch(queue, pr, 60_000)
+    await expect(runDurableObjectAlarm(queue)).rejects.toThrow("returned 503")
+    expect((await entries(queue))[0]).toMatchObject({ phase: "running", active: { job: old } })
+
+    await setAmbiguousDispatch(queue, pr, 16 * 60_000)
+    await alarms(1, queue)
+    expect(failures).toBe(2)
+    const [queued] = await entries(queue)
+    expect(queued?.phase).toBe("waiting")
+    expect(queued?.active).toBeUndefined()
+    await alarms(6, queue)
+    expect(jobs.at(-1)?.candidate.pr).toBe(waiting)
+  } finally {
+    fail = false
+  }
+})
 
 it("only squashes a matching candidate with the inspection App's successful check", async () => {
   const { GitHub, MergeMismatchError } = await import("../src/github.ts")

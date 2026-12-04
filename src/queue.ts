@@ -448,18 +448,26 @@ export class MergeQueue extends DurableObject<Env> {
       }
       return
     }
-    const run = active.run ?? (await this.recoverRun(active))
-    active.run = run
-    active.poll = Date.now() + POLL
-    this.save(entry)
+    const expiresAt = active.attempted + DISPATCH_EXPIRY
+    let run = active.run
     if (run === undefined) {
-      // GitHub accepted the dispatch ambiguously but never created a run; release the slot.
-      if (Date.now() - (active.attempted ?? 0) < DISPATCH_EXPIRY) return
+      try {
+        run = await this.recoverRun(active)
+      } catch (error) {
+        if (Date.now() < expiresAt) throw error
+      }
+    }
+    if (run === undefined && Date.now() >= expiresAt) {
+      // The dispatch could not be confirmed before expiry.
       console.log(JSON.stringify({ event: "dispatch_expired", pr: entry.pr, job: active.job.id }))
-      if (outdated) return this.finish({ ...entry, active: undefined })
+      if (!entry.candidate || entry.synced === false) return this.finish(entry)
       this.save({ ...entry, phase: "waiting", active: undefined, dirty: true })
       return
     }
+    active.run = run
+    active.poll = Date.now() + POLL
+    this.save(entry)
+    if (run === undefined) return
     const info = await this.github.readRun(run)
     if (info.status !== "completed") {
       if ((outdated || info.head_sha !== this.env.MANAGEMENT_SHA) && !active.cancelled) {

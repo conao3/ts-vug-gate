@@ -24,12 +24,17 @@ let
     overlays = [ ];
   };
   lib = base.lib;
-  put =
-    set: path: value:
-    if path == [ ] then
-      value
+  applyAt =
+    final: set: path: make:
+    let
+      k = builtins.head path;
+      rest = builtins.tail path;
+      next = base: if rest == [ ] then make final base else applyAt final base rest make;
+    in
+    if set ? overrideScope then
+      set.overrideScope (_sfinal: sprev: { ${k} = next sprev.${k}; })
     else
-      set // { ${builtins.head path} = put set.${builtins.head path} (builtins.tail path) value; };
+      set // { ${k} = next set.${k}; };
   recipe =
     pkgs: prev: o:
     let
@@ -43,7 +48,7 @@ let
       ) o.patches;
     in
     if o.recipe == "nix-package" then
-      (lib.getAttrFromPath o.attr prev).overrideAttrs (old: {
+      prev.overrideAttrs (old: {
         inherit (o) version;
         inherit src;
         patches = (old.patches or [ ]) ++ patches;
@@ -60,11 +65,17 @@ let
         installPhase = "runHook preInstall; mkdir -p $out; cp -r . $out; runHook postInstall";
       };
   pkgs = base.appendOverlays (
-    map (o: final: prev: {
-      ${builtins.head o.attr} = put prev.${builtins.head o.attr} (builtins.tail o.attr) (
-        recipe final prev o
-      );
-    }) r.overlay_packages
+    map (
+      o: final: prev:
+      let
+        head = builtins.head o.attr;
+        rest = builtins.tail o.attr;
+        make = pkgs: basePackage: recipe pkgs basePackage o;
+      in
+      {
+        ${head} = if rest == [ ] then make final prev.${head} else applyAt final prev.${head} rest make;
+      }
+    ) r.overlay_packages
   );
   drv = lib.getAttrFromPath r.package.attr pkgs;
 in
