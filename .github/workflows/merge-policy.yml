@@ -81,6 +81,7 @@ jobs:
       - id: build
         env:
           PACKAGES: ${{ needs.inspect.outputs.repeat }}
+          REBUILD: "1"
         run: python3 scripts/inspect.py build
   decide:
     name: Decide merge policy

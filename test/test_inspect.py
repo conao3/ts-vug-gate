@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -212,11 +214,14 @@ class InspectStarlarkTest(unittest.TestCase):
                 )
             )
             fake_path = "/nix/store/sd779x86bjaqxj2lzh2jsir4h0zjz6d1-hello-2.12.3"
+            fake_drv = "/nix/store/sd779x86bjaqxj2lzh2jsir4h0zjz6d1-hello-2.12.3.drv"
             nar = "sha256-" + "A" * 43 + "="
             calls = []
 
             def fake_nix(*args, builds=False):
                 calls.append(args)
+                if args[0] == "eval" and args[-1].endswith(".drvPath"):
+                    return json.dumps(fake_drv)
                 if args[0] == "eval":
                     return json.dumps(fake_path)
                 if args[0] == "path-info":
@@ -228,6 +233,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.object(module, "nix", side_effect=fake_nix),
                 mock.patch.object(module, "dump_hash", return_value=nar),
                 mock.patch.object(module, "abi", return_value=[]),
+                mock.patch.object(module, "smoke", return_value=1) as smoke,
             ):
                 module.build(
                     {"base_sha": "a" * 40, "head_sha": "b" * 40, "tree_oid": "c" * 40},
@@ -244,8 +250,12 @@ class InspectStarlarkTest(unittest.TestCase):
                     "status": "passed",
                     "records": {"packages/he/hello/versions/2.12.2.star": {"out": fake_path}},
                     "nar": {fake_path: nar},
+                    "executed": 1,
+                    "wired": [],
+                    "rebuilt": False,
                 },
             )
+            self.assertEqual(smoke.call_args.args[1], [fake_path])
             self.assertEqual(calls[0][0], "eval")
             self.assertEqual(calls[1], ("build", "--no-link", "--max-jobs", "0", fake_path))
 
@@ -254,6 +264,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.object(module, "nix", side_effect=fake_nix),
                 mock.patch.object(module, "dump_hash", return_value="sha256-" + "B" * 43 + "="),
                 mock.patch.object(module, "abi", return_value=[]),
+                mock.patch.object(module, "smoke", return_value=1),
             ):
                 module.build({"base_sha": "a" * 40}, ["hello"])
             failed = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
@@ -269,6 +280,32 @@ class InspectStarlarkTest(unittest.TestCase):
                 module.build({"base_sha": "a" * 40}, ["hello"])
             failed = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
             self.assertIn("ELF ABI check failed", failed["hello"]["reason"])
+
+            smoke_failure = subprocess.CalledProcessError(1, ["nix", "build"], stderr="hello: exit 127")
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file)}),
+                mock.patch.object(module, "nix", side_effect=fake_nix),
+                mock.patch.object(module, "dump_hash", return_value=nar),
+                mock.patch.object(module, "abi", return_value=[]),
+                mock.patch.object(module, "smoke", side_effect=smoke_failure),
+            ):
+                module.build({"base_sha": "a" * 40}, ["hello"])
+            failed = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
+            self.assertEqual(failed["hello"], {"status": "failed", "reason": "hello: exit 127"})
+
+            calls.clear()
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file), "REBUILD": "1"}),
+                mock.patch.object(module, "nix", side_effect=fake_nix),
+                mock.patch.object(module, "dump_hash", return_value=nar),
+                mock.patch.object(module, "abi", return_value=[]),
+                mock.patch.object(module, "smoke", return_value=1),
+            ):
+                module.build({"base_sha": "a" * 40}, ["hello"])
+            rebuilt = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
+            self.assertTrue(rebuilt["hello"]["rebuilt"])
+            self.assertIn(("build", "--no-link", "--rebuild", "--max-jobs", "auto",
+                           f"{fake_drv}^out"), calls)
 
 
 def elf_bytes(interp=None, needed=(), runpath=None, soname=None):
@@ -438,36 +475,188 @@ class IsolatedChecksTest(unittest.TestCase):
         self.assertEqual(self.module.sri("sha256:" + encoded), digest)
 
     def test_isolated_check_statuses(self):
-        row = {"status": "passed", "records": {"r": {"out": "/p"}}, "nar": {"/p": "sha256-x"}}
+        row = {"status": "passed", "records": {"r": {"out": "/p"}}, "nar": {"/p": "sha256-x"},
+               "executed": 1, "wired": [], "rebuilt": False}
+        again = row | {"rebuilt": True}
         failed = {"status": "failed", "reason": "cache miss"}
         isolated = self.module.isolated
-        self.assertEqual(isolated("a", {"a": row}, {"a": row}, {}), {6: "passed", 7: "passed", 8: "passed"})
+        self.assertEqual(isolated("a", {"a": row}, {"a": again}, {}), {6: "passed", 7: "passed", 8: "passed"})
         self.assertEqual(isolated("a", {"a": failed}, {"a": failed}, {}), {6: "failed", 7: "failed", 8: "failed"})
         self.assertEqual(isolated("a", {}, {}, {}), {6: "incomplete", 7: "incomplete", 8: "incomplete"})
-        other = {**row, "nar": {"/p": "sha256-y"}}
+        other = {**again, "nar": {"/p": "sha256-y"}}
         self.assertEqual(isolated("a", {"a": row}, {"a": other}, {})[8], "failed")
-        self.assertEqual(isolated("a", {"a": row, "b": failed}, {"a": row}, {"a": ["b"]})[7], "failed")
-        self.assertEqual(isolated("a", {"a": row}, {"a": row}, {"a": ["b"]})[7], "incomplete")
+        self.assertEqual(isolated("a", {"a": row, "b": failed}, {"a": again}, {"a": ["b"]})[7], "failed")
+        self.assertEqual(isolated("a", {"a": row}, {"a": again}, {"a": ["b"]})[7], "incomplete")
+        # Two runners that only fetched the same substitute prove nothing about reproducibility.
+        self.assertEqual(isolated("a", {"a": row}, {"a": row}, {})[8], "incomplete")
+        # Realisation and an ELF scan alone are not execution evidence.
+        unexecuted = {k: v for k, v in row.items() if k != "executed"}
+        self.assertEqual(isolated("a", {"a": unexecuted}, {"a": again}, {})[6], "incomplete")
+        # A dependant of a changed overlay must be built against the candidate overlay.
+        stale = row | {"wired": []}
+        wired = row | {"wired": ["a"]}
+        self.assertEqual(isolated("a", {"a": row, "b": stale}, {"a": again}, {"a": ["b"]}, ["a"])[7],
+                         "incomplete")
+        self.assertEqual(isolated("a", {"a": row, "b": wired}, {"a": again}, {"a": ["b"]}, ["a"])[7],
+                         "passed")
 
-    def test_overlay_expression(self):
-        build = {
+    def overlay_build(self, url="https://ftp.gnu.org/gnu/hello/hello-2.12.2.tar.gz"):
+        return {
             "kind": "overlay",
             "recipe": "nix-package",
             "nixpkgs_rev": "a" * 40,
             "nix_system": "x86_64-linux",
             "nix_attribute": ["hello"],
             "outputs": ["out"],
-            "source": {"url": "https://ftp.gnu.org/gnu/hello/hello-2.12.2.tar.gz", "sha256": "5" * 64},
+            "version": "2.12.2",
+            "source": {"url": url, "sha256": "5" * 64},
             "patches": [{"file": "fix.patch", "sha256": "6" * 64}],
         }
-        expression = self.module.overlay_expression(build)
-        self.assertIn('builtins.getFlake "github:NixOS/nixpkgs/' + "a" * 40, expression)
-        self.assertIn('(pkgs."hello").overrideAttrs', expression)
-        self.assertIn('sha256 = "' + "5" * 64 + '"', expression)
-        self.assertIn(str(self.module.PATCHES / ("6" * 64)), expression)
-        unpack = self.module.overlay_expression(build | {"recipe": "unpack-elf"})
-        self.assertIn("pkgs.runCommand", unpack)
 
+    def test_realise_request_is_json_data(self):
+        build = self.overlay_build()
+        dependant = {**build, "kind": "nix-output", "nix_attribute": ["curl"], "outputs": ["bin"]}
+        request = self.module.realise_request(dependant, [build | {"package": "hello"}])
+        self.assertEqual(request["package"], {"attr": ["curl"], "outputs": ["bin"]})
+        self.assertEqual(request["overlay_packages"], [{
+            "attr": ["hello"],
+            "version": "2.12.2",
+            "recipe": "nix-package",
+            "source": build["source"],
+            "patches": [{"path": str(self.module.PATCHES / ("6" * 64) / "fix.patch"),
+                         "sha256": "6" * 64}],
+        }])
+        calls = []
+
+        def fake_nix(*args, builds=False):
+            calls.append((args, builds))
+            if args[0] == "eval":
+                return json.dumps({"drvPath": "/nix/store/" + "a" * 32 + "-curl.drv",
+                                   "outputs": {"bin": "/nix/store/" + "b" * 32 + "-curl-bin"}})
+            return ""
+
+        store = re.compile(r"/nix/store/[a-z0-9]{32}-[A-Za-z0-9+._?=-]+")
+        with (
+            mock.patch.object(self.module, "nix", side_effect=fake_nix),
+            mock.patch.object(self.module, "STORE_PATH", store),
+        ):
+            paths = self.module.resolve(dependant, [build | {"package": "hello"}], rebuild=True)
+        self.assertEqual(paths, {"bin": "/nix/store/" + "b" * 32 + "-curl-bin"})
+        evaluate, realise, rebuild = calls
+        self.assertNotIn("--expr", evaluate[0])
+        self.assertEqual(evaluate[0][:5], ("eval", "--impure", "--json", "--file", self.module.REALISE))
+        self.assertEqual(evaluate[0][-1], "realised")
+        self.assertEqual(json.loads(evaluate[0][-2]), request)
+        self.assertEqual(realise, (("build", "--no-link", "--max-jobs", "auto",
+                                    "/nix/store/" + "a" * 32 + "-curl.drv^bin"), True))
+        self.assertIn("--rebuild", rebuild[0])
+
+    @unittest.skipUnless(shutil.which("nix"), "needs nix")
+    def test_candidate_url_cannot_inject_nix_code(self):
+        nixpkgs = self.root / "nixpkgs"
+        self.write(nixpkgs / "default.nix", b"""
+{ ... }:
+let
+  lib = {
+    attrByPath = path: default: set: builtins.foldl' (s: k: s.${k}) set path;
+    last = list: builtins.elemAt list (builtins.length list - 1);
+  };
+  base = {
+    inherit lib;
+    fetchurl = args: { inherit (args) url sha256; };
+    hello.overrideAttrs = f: let a = f { }; in {
+      drvPath = "/nix/store/fake.drv";
+      out.outPath = a.src.url;
+    };
+    appendOverlays = overlays:
+      let final = builtins.foldl' (acc: o: acc // o final acc) base overlays; in final;
+  };
+in base
+""")
+        payload = 'https://example.test/${builtins.readFile "/etc/hostname"}${builtins.throw "injected"}'
+        build = self.overlay_build(payload) | {"patches": []}
+        request = self.module.realise_request(build, [build])
+        base = ["nix", "--extra-experimental-features", "nix-command", "eval", "--impure", "--json"]
+        result = subprocess.run(
+            [*base, "--file", str(self.module.REALISE), "--argstr", "request", json.dumps(request),
+             "--arg", "nixpkgs", str(nixpkgs), "realised"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outputs"], {"out": payload})
+        # The removed string interpolation evaluated the same payload as Nix code.
+        legacy = subprocess.run([*base, "--expr", json.dumps(payload)], capture_output=True, text=True)
+        self.assertNotEqual(legacy.returncode, 0)
+        self.assertIn("injected", legacy.stderr)
+
+    def test_overlay_plan_keeps_version_and_patch_names(self):
+        root = self.root / "candidate"
+        self.write(root / "packages/he/hello/patches/fix.patch", b"patch\n")
+        digest = __import__("hashlib").sha256(b"patch\n").hexdigest()
+        value = {
+            "version": "2.12.2",
+            "build": {"kind": "overlay", "recipe": "unpack-elf", "nix_system": "x86_64-linux",
+                      "nixpkgs_rev": "a" * 40, "nix_attribute": ["hello"], "outputs": ["out"]},
+            "source": {"url": "https://ftp.gnu.org/gnu/hello/hello-2.12.2.tar.gz", "sha256": "5" * 64},
+            "patches": [{"file": "fix.patch", "sha256": digest}],
+        }
+        row = self.module.overlay("packages/he/hello/versions/2.12.2.star", value, root)
+        self.assertEqual(row["version"], "2.12.2")
+        self.assertEqual((self.module.PATCHES / digest / "fix.patch").read_bytes(), b"patch\n")
+        with self.assertRaises(ValueError):
+            self.module.overlay("packages/he/hello/versions/2.12.2.star",
+                                {k: v for k, v in value.items() if k != "version"}, root)
+
+    def test_candidate_overlays_wire_reverse_dependants(self):
+        root = self.root / "candidate"
+        records = {
+            "packages/zl/zlib/versions/1.star": {
+                "version": "1", "source": {"url": "https://zlib.net/zlib-1.tar.gz", "sha256": "5" * 64},
+                "patches": [],
+                "build": {"kind": "overlay", "recipe": "nix-package", "nix_system": "x86_64-linux",
+                          "nixpkgs_rev": "a" * 40, "nix_attribute": ["zlib"], "outputs": ["out"]},
+            },
+            "packages/zl/zlib/versions/0.star": {"build": {"kind": "overlay"}},
+        }
+        wired = self.module.candidate_overlays(
+            records, {"packages/zl/zlib/versions/1.star"}, {"zlib": ["curl", "git"]}, root
+        )
+        self.assertEqual(sorted(wired), ["curl", "git"])
+        self.assertEqual([row["package"] for row in wired["curl"]], ["zlib"])
+        self.assertEqual(wired["curl"][0]["nix_attribute"], ["zlib"])
+
+    def test_starlark_load_forms(self):
+        file = self.write(self.root / "a.star", b"""
+load(
+    "//lib/one.star",
+    "x",
+)
+load('//lib/two.star', alias = "y")
+load(\"\"\"//lib/three.star\"\"\", z = 'z')
+# load("//lib/comment.star", "c")
+TEXT = 'load("//lib/string.star", "s")'
+""")
+        self.assertEqual(self.module.loads(file), ["//lib/one.star", "//lib/two.star", "//lib/three.star"])
+        self.assertIsNone(self.module.loads(self.write(self.root / "b.star", b"load(NAME, 'x')\n")))
+        self.assertIsNone(self.module.loads(self.write(self.root / "c.star", b"load(\n")))
+
+    def test_unparseable_starlark_imports_every_changed_lib(self):
+        candidate = self.root / "candidate"
+        self.write(candidate / "lib/release.star", b"def source(): pass\n")
+        self.write(candidate / "packages/he/hello/versions/1.star", b"load(\n")
+        self.write(candidate / "packages/gr/grep/versions/1.star",
+                   b"load(\n  '//lib/release.star',\n  s = 'source',\n)\n")
+        self.write(candidate / "packages/se/sed/versions/1.star", b"X = 1\n")
+        self.assertEqual(
+            self.module.lib_importers([{"path": "lib/release.star"}], [candidate]), {"hello", "grep"}
+        )
+
+    @unittest.skipUnless(shutil.which("nix-store"), "needs nix-store")
+    def test_dump_hash_reports_failed_dump(self):
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.module.dump_hash("/nix/store/" + "0" * 32 + "-missing")
+        self.assertTrue(error.exception.returncode)
+        self.assertTrue(error.exception.stderr)
 
 if __name__ == "__main__":
     unittest.main()
