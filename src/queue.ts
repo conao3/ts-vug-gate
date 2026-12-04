@@ -53,6 +53,7 @@ const entrySchema = z.object({
   review: z.string().optional(),
   managementShaMismatch: z.boolean().optional(),
   mergePending: z.boolean().optional(),
+  merged: z.boolean().optional(),
   approvalPoll: z.number().optional(),
 })
 const attemptSchema = z.object({
@@ -277,6 +278,7 @@ export class MergeQueue extends DurableObject<Env> {
         candidate: next.candidate,
         phase,
         dirty: !next.merged,
+        merged: next.merged || undefined,
         synced: next.synced,
         sameRepo: next.sameRepo,
         queued: prior?.queued ?? Date.now(),
@@ -683,6 +685,11 @@ export class MergeQueue extends DurableObject<Env> {
     }
     const notice = entries.find((entry) => entry.dirty)
     if (notice) {
+      if (notice.merged && notice.phase === "inactive") {
+        // A merged pull request keeps the decision its merge was based on.
+        this.save({ ...notice, dirty: false, mergePending: false, approvalPoll: undefined })
+        return TICK
+      }
       const target = this.github.mergeTarget(notice.target)
       const candidate = notice.candidate
       const eligible =

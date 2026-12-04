@@ -840,6 +840,20 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     ),
   ).toBe(false)
   expect(mergedPrs).toEqual([{ pr: 10, sha: pr10Head }])
+  // The closed-PR webhook after the merge keeps the last decision instead of a failed notice
+  expect(latestCheck("vug/merge-policy", pr10Head)?.conclusion).toBe("success")
+  expect((await event(10, true, 100)).status).toBe(202)
+  await alarms(6)
+  expect((await entries()).find((row) => row.pr === 10)?.phase).toBe("inactive")
+  // The merge attempt can resolve after the webhook and mark the closed entry dirty again
+  await runInDurableObject(stub(), async (_instance, state) => {
+    state.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(entry, '$.dirty', json('true')) WHERE repo = 100 AND pr = 10",
+    )
+    await state.storage.setAlarm(Date.now())
+  })
+  await alarms(6)
+  expect(latestCheck("vug/merge-policy", pr10Head)?.conclusion).toBe("success")
 
   // Gate test 2: approval_change PR waits for owner approval on latest head, then merges
   const pr11Head = sha("2")
