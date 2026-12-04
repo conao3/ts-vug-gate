@@ -739,6 +739,8 @@ def parse_elf(path):
         info = dict(interp=None, needed=[], soname=None, rpath=[], runpath=None)
         for kind, offset, _, size in segments:
             if kind == PT_INTERP:
+                if info["interp"] is not None:
+                    raise ValueError("ELF has multiple PT_INTERP segments")
                 end = offset + size
                 if end > len(data):
                     raise ValueError("PT_INTERP segment extends beyond the file")

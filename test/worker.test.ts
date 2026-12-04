@@ -396,6 +396,38 @@ it("requeues a synchronized replacement when its predecessor's ambiguous dispatc
   expect(replacement?.id).not.toBe(old?.id)
 })
 
+it("defers an expired replacement when the author already occupies the waiting slot", async () => {
+  const queue = config.QUEUE.getByName("replacement-expiry-deferred")
+  const pr = 33
+  const waiting = 34
+  snapshots.set(pr, { author: 113, head: sha("5") })
+  snapshots.set(waiting, { author: 113, head: sha("6") })
+  await intake(queue, pr)
+  await alarms(6, queue)
+  const old = jobs.pop()?.candidate
+  expect(old).toMatchObject({ pr, head_sha: sha("5") })
+  await setAmbiguousDispatch(queue, pr, 60_000)
+
+  await intake(queue, waiting)
+  await alarms(3, queue)
+  expect((await entries(queue)).map(({ pr: id, phase }) => [id, phase])).toEqual([
+    [pr, "running"],
+    [waiting, "waiting"],
+  ])
+
+  snapshots.set(pr, { author: 113, head: sha("7") })
+  await intake(queue, pr)
+  await alarms(3, queue)
+  await setAmbiguousDispatch(queue, pr, 16 * 60_000)
+  await alarms(1, queue)
+  const afterExpiry = await entries(queue)
+  expect(afterExpiry.filter((row) => row.phase === "waiting")).toHaveLength(1)
+  expect(afterExpiry.find((row) => row.pr === pr)).toMatchObject({
+    phase: "deferred",
+    active: undefined,
+  })
+})
+
 it("releases the global slot when run listing keeps failing past dispatch expiry", async () => {
   const queue = config.QUEUE.getByName("run-list-expiry")
   const pr = 31

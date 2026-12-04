@@ -993,6 +993,23 @@ in make [ ]
         self.assertEqual(self.module.isolated("zlib", primary, primary, {"zlib": ["curl"]}, expected)[7],
                          "passed")
 
+    def test_duplicate_pt_interp_is_rejected(self):
+        first = b"/nix/store/" + b"a" * 32 + b"-glibc/lib/ld-linux-x86-64.so.2\0"
+        second = b"/nix/store/" + b"b" * 32 + b"-glibc/lib/ld-linux-x86-64.so.2\0"
+        header = bytearray(64)
+        header[0:4] = b"\x7fELF"
+        header[4] = 2
+        header[5] = 1
+        struct.pack_into("<Q", header, 32, 64)
+        struct.pack_into("<HH", header, 54, 56, 2)
+        off1 = 64 + 2 * 56
+        off2 = off1 + len(first)
+        ph1 = struct.pack("<IIQQQQQQ", 3, 4, off1, 0, 0, len(first), len(first), 1)
+        ph2 = struct.pack("<IIQQQQQQ", 3, 4, off2, 0, 0, len(second), len(second), 1)
+        bad = self.write(self.root / "dup-interp", bytes(header) + ph1 + ph2 + first + second)
+        with self.assertRaisesRegex(ValueError, "multiple PT_INTERP"):
+            self.module.elf(bad)
+
     @unittest.skipUnless(shutil.which("sh"), "needs sh")
     def test_dump_hash_drains_stderr(self):
         script = self.write(self.root / "bin" / "nix-store",

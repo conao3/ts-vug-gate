@@ -461,7 +461,14 @@ export class MergeQueue extends DurableObject<Env> {
       // The dispatch could not be confirmed before expiry.
       console.log(JSON.stringify({ event: "dispatch_expired", pr: entry.pr, job: active.job.id }))
       if (!entry.candidate || entry.synced === false) return this.finish(entry)
-      this.save({ ...entry, phase: "waiting", active: undefined, dirty: true })
+      const authorWaiting = this.entries().filter(
+        (row) =>
+          row.author === entry.author &&
+          row.phase === "waiting" &&
+          !(row.target.repo_id === entry.target.repo_id && row.pr === entry.pr),
+      ).length
+      const phase = authorWaiting >= this.limit("WAITING_PER_AUTHOR") ? "deferred" : "waiting"
+      this.save({ ...entry, phase, active: undefined, dirty: true })
       return
     }
     active.run = run
