@@ -422,10 +422,9 @@ it("defers an expired replacement when the author already occupies the waiting s
   await alarms(1, queue)
   const afterExpiry = await entries(queue)
   expect(afterExpiry.filter((row) => row.phase === "waiting")).toHaveLength(1)
-  expect(afterExpiry.find((row) => row.pr === pr)).toMatchObject({
-    phase: "deferred",
-    active: undefined,
-  })
+  const deferred = afterExpiry.find((row) => row.pr === pr)
+  expect(deferred?.phase).toBe("deferred")
+  expect(deferred?.active).toBeUndefined()
 })
 
 it("releases the global slot when run listing keeps failing past dispatch expiry", async () => {
