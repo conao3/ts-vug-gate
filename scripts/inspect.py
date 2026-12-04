@@ -122,7 +122,9 @@ def prepare(request):
     before, after = tree(base), tree(head)
     materialize(after, TEMP / "candidate")
     materialize(before, TEMP / "base")
-    _, base_records = check_tree(TEMP / "base")
+    base_code, base_records = check_tree(TEMP / "base")
+    if base_code != 0:
+        raise ValueError("The base tree does not evaluate; its dependency edges are unknown")
     code, records = check_tree(TEMP / "candidate")
     changes = [
         dict(
@@ -188,10 +190,26 @@ def loads(path):
     return modules
 
 
-def load_target(directory, target):
-    if target.startswith("//"):
-        return posixpath.normpath(target[2:])
-    return posixpath.normpath(posixpath.join(directory, target.removeprefix(":")))
+def relative(value):
+    return (not value.startswith("/") and not any(char in value for char in ":\\\0\n\r")
+            and all(part not in ("", ".", "..") for part in value.split("/")))
+
+
+def load_target(importer, target):
+    """The file a load names, or None when rust-vug `starlark.rs` `load_path` would reject it."""
+    if target.startswith("//lib/"):
+        name = target.removeprefix("//lib/")
+        if not relative(name) or "/" in name or not name.endswith(".star"):
+            return None
+        return f"lib/{name}"
+    name = target.removeprefix("./")
+    if not relative(name) or not name.endswith(".star"):
+        return None
+    path = posixpath.join(posixpath.dirname(importer), name)
+    if importer.startswith("lib/"):
+        return path if posixpath.dirname(path) == "lib" else None
+    package = "/".join(importer.split("/")[:3])
+    return path if path.startswith(package + "/") else None
 
 
 def lib_importers(changes, roots):
@@ -211,24 +229,23 @@ def lib_importers(changes, roots):
     for root in roots:
         cache = {}
 
-        def targets(relative):
-            if relative not in cache:
-                file = root / relative
+        def targets(file_path):
+            if file_path not in cache:
+                file = root / file_path
                 found = loads(file) if file.is_file() else []
-                cache[relative] = None if found is None else {
-                    load_target(posixpath.dirname(relative), target) for target in found
-                }
-            return cache[relative]
+                paths = None if found is None else {load_target(file_path, target) for target in found}
+                cache[file_path] = None if paths is None or None in paths else paths
+            return cache[file_path]
 
         for file in sorted(root.glob("packages/*/*/**/*.star")):
-            relative = file.relative_to(root).as_posix()
-            if not RECORD_FILE.fullmatch(relative):
+            start = file.relative_to(root).as_posix()
+            if not RECORD_FILE.fullmatch(start):
                 continue
-            seen, queue = {relative}, [relative]
+            seen, queue = {start}, [start]
             while queue:
                 found = targets(queue.pop())
                 if found is None or found & changed:
-                    importers.add(package_of(relative))
+                    importers.add(package_of(start))
                     break
                 queue.extend(found - seen)
                 seen |= found
@@ -359,7 +376,7 @@ def candidate_overlays(records, base_records, reverse, root):
     wired = {}
     for name, dependants in reverse.items():
         rows = [
-            overlay(path, value, root) | dict(package=name)
+            overlay(path, value, root) | dict(package=name, record=path)
             for path, value in sorted(records.items())
             if (match := VERSION_RECORD.fullmatch(path)) and match[1] == name
             and value != base_records.get(path)
@@ -394,7 +411,11 @@ def nix_plan(identity, targets, records, root=None, base_records=None, reverse=N
                         overlays={name: wired.get(name, []) for name in targets}))
     )
     print(f"Verified plan: {sum(len(rows) for rows in plan.values())} records")
-    return sorted({row["package"] for rows in wired.values() for row in rows})
+    expected = {}
+    for rows in wired.values():
+        for row in rows:
+            expected.setdefault(row["package"], set()).add(row["record"])
+    return {package: sorted(records) for package, records in sorted(expected.items())}
 
 
 def flatten(value, prefix=""):
@@ -487,7 +508,7 @@ def inspect(request):
         print(f"Shared lib importers: {', '.join(sorted(importers))}")
     reverse = reverse_dependencies(dependency_graph(records, base_records), impacted)
     plan = sorted(set(impacted).union(*reverse.values()) if reverse else impacted)
-    targets, wired = [], []
+    targets, wired = [], {}
     if (
         scope["Scope"] in ("passed", "requires_approval")
         and all(row["status"] in ("passed", "requires_approval") for row in data["results"])
@@ -558,8 +579,8 @@ def evaluate(request):
 def resolve(build, overlays=(), rebuild=False):
     """Realise one record; candidate overlays and overlaid dependants build in the sandbox.
 
-    Returns the output paths and the candidate packages whose overlaid derivations are in the
-    derivation closure of this record.
+    Returns the output paths, the record's derivation, and the derivation of each candidate
+    overlay record (by record path) that is in the derivation closure of this record.
     """
     local = build["kind"] == "overlay" or bool(overlays)
     if local:
@@ -584,7 +605,7 @@ def resolve(build, overlays=(), rebuild=False):
                                    or not STORE_PATH.fullmatch(derivation)
                                    or not derivation.endswith(".drv")):
         raise ValueError(f"Invalid derivation for {attribute_path(build)}")
-    wired = set()
+    wired = {}
     if overlays:
         if len(overlay_drvs) != len(overlays) or not all(
             isinstance(drv, str) and STORE_PATH.fullmatch(drv) and drv.endswith(".drv")
@@ -593,7 +614,7 @@ def resolve(build, overlays=(), rebuild=False):
             raise ValueError(f"Invalid overlay derivations for {attribute_path(build)}")
         requisites = set(command("nix-store", "--query", "--requisites", derivation,
                                  capture_output=True, text=True).stdout.split())
-        wired = {row["package"] for row, drv in zip(overlays, overlay_drvs) if drv in requisites}
+        wired = {row["record"]: drv for row, drv in zip(overlays, overlay_drvs) if drv in requisites}
     if local:
         nix("build", "--no-link", "--max-jobs", "auto",
             f"{derivation}^{','.join(build['outputs'])}", builds=True)
@@ -602,20 +623,27 @@ def resolve(build, overlays=(), rebuild=False):
     if rebuild:
         nix("build", "--no-link", "--rebuild", "--max-jobs", "auto",
             f"{derivation}^{','.join(build['outputs'])}", builds=True)
-    return paths, wired
+    return paths, derivation, wired
 
 
-def smoke(build, paths):
-    """Check 6 execution: run every bin/* executable of the outputs in the Nix sandbox."""
+def smoke(build, paths, executables):
+    """Check 6 execution: run the bin/ and libexec/ entry points of the outputs in the Nix sandbox."""
+    if not executables:
+        return 0
+    if any("\n" in path for path in executables):
+        raise ValueError("Executable paths must not contain newlines")
     request = dict(rev=build["nixpkgs_rev"], nixpkgs_hash=nixpkgs_hash(build["nixpkgs_rev"]),
-                   system=build["nix_system"], paths=sorted(paths))
+                   system=build["nix_system"], paths=sorted(paths), executables=executables)
     derivation = json.loads(nix("eval", "--impure", "--json", "--file", SMOKE,
                                 "--argstr", "request", json.dumps(request), "drvPath"))
     if not isinstance(derivation, str) or not STORE_PATH.fullmatch(derivation):
         raise ValueError("Invalid smoke derivation")
     out = json.loads(nix("build", "--no-link", "--json", "--max-jobs", "auto",
                          f"{derivation}^out", builds=True))
-    return int(Path(out[0]["outputs"]["out"]).read_text().strip())
+    count = int(Path(out[0]["outputs"]["out"]).read_text().strip())
+    if count != len(executables):
+        raise ValueError(f"The smoke run executed {count} of {len(executables)} entry points")
+    return count
 
 
 def nix32_decode(text):
@@ -703,7 +731,8 @@ def parse_elf(path):
             else:
                 kind, p_offset, p_vaddr, _, p_filesz = struct.unpack_from(endian + "IIIII", data, offset)
             segments.append((kind, p_offset, p_vaddr, p_filesz))
-        info = dict(interp=None, needed=[], soname=None, rpath=[], runpath=[])
+        # runpath stays None without DT_RUNPATH; an empty DT_RUNPATH still disables DT_RPATH.
+        info = dict(interp=None, needed=[], soname=None, rpath=[], runpath=None)
         for kind, offset, _, size in segments:
             if kind == PT_INTERP:
                 info["interp"] = data[offset:offset + size].split(b"\0", 1)[0].decode()
@@ -735,9 +764,8 @@ def parse_elf(path):
             elif tag == DT_SONAME:
                 info["soname"] = string(value)
             elif tag in (DT_RPATH, DT_RUNPATH):
-                info["rpath" if tag == DT_RPATH else "runpath"] += [
-                    entry for entry in string(value).split(":") if entry
-                ]
+                key = "rpath" if tag == DT_RPATH else "runpath"
+                info[key] = (info[key] or []) + [entry for entry in string(value).split(":") if entry]
         return info
 
 
@@ -757,6 +785,11 @@ def process_unit(executable, info, closure):
     interp = os.path.realpath(info["interp"])
     if store_root(interp) not in closure or not os.path.isfile(interp):
         return [f"{executable}: interpreter {info['interp']} is outside the closure"]
+    try:
+        if not elf(interp):
+            return [f"{executable}: interpreter {interp} is not an ELF object"]
+    except ValueError as error:
+        return [f"{executable}: interpreter {error}"]
     defaults = [os.path.dirname(interp)]
     realised = {}
     queue = [(executable, info, [])]
@@ -764,7 +797,7 @@ def process_unit(executable, info, closure):
     while queue:
         current, details, inherited = queue.pop()
         origin = os.path.dirname(current)
-        if details["runpath"]:
+        if details["runpath"] is not None:
             directories, passed = search_dirs(details["runpath"], origin), []
         else:
             own = search_dirs(details["rpath"], origin)
@@ -799,14 +832,43 @@ def process_unit(executable, info, closure):
     return problems
 
 
+def entry_points(outputs, closure):
+    """Executable files under bin/ and libexec/, following symlinks without leaving the closure.
+
+    Returns (path, resolved path) pairs, one per resolved file, and the problems found.
+    """
+    found, problems, seen = [], [], set()
+    for root in outputs:
+        stack = [os.path.join(root, name) for name in ("libexec", "bin")]
+        while stack:
+            path = stack.pop()
+            if not os.path.lexists(path):
+                continue
+            real = os.path.realpath(path)
+            if store_root(real) not in closure:
+                problems.append(f"{path}: resolves outside the closure ({real})")
+                continue
+            if real in seen:
+                continue
+            seen.add(real)
+            if os.path.isdir(real):
+                stack.extend(os.path.join(path, name) for name in sorted(os.listdir(real), reverse=True))
+            elif not os.path.isfile(real):
+                problems.append(f"{path}: dangling or cyclic symlink")
+            elif os.access(real, os.X_OK) and not re.search(r"\.so(\.|$)", os.path.basename(path)):
+                found.append((path, real))
+    return found, problems
+
+
 def abi(outputs, closure):
-    problems = []
+    problems, scanned = [], set()
     for root in outputs:
         for directory, _, files in os.walk(root):
             for file in sorted(files):
                 path = os.path.join(directory, file)
                 if os.path.islink(path) or not os.path.isfile(path):
                     continue
+                scanned.add(os.path.realpath(path))
                 try:
                     info = elf(path)
                 except ValueError as error:
@@ -814,20 +876,36 @@ def abi(outputs, closure):
                     continue
                 if not info:
                     continue
-                for entry in info["rpath"] + info["runpath"]:
+                for entry in info["rpath"] + (info["runpath"] or []):
                     if entry.startswith("/") and store_root(entry) not in closure:
                         problems.append(f"{path}: search path {entry} is outside the closure")
                 if info["interp"]:
                     problems += process_unit(path, info, closure)
-    return problems
+    executables, found = entry_points(outputs, closure)
+    problems += found
+    for path, real in executables:
+        if real in scanned:
+            continue
+        try:
+            info = elf(real)
+        except ValueError as error:
+            problems.append(str(error))
+            continue
+        if info and info["interp"]:
+            problems += process_unit(path, info, closure)
+    return problems, [path for path, _ in executables]
 
 
 def check_package(rows, overlays=(), rebuild=False):
-    records, nar, local = {}, {}, {}
-    wired = {row["package"] for row in overlays}
+    records, nar, local, drvs = {}, {}, {}, {}
+    wired = None
     for path, build in sorted(rows.items()):
-        records[path], reached = resolve(build, overlays, rebuild)
-        wired &= reached
+        records[path], derivation, reached = resolve(build, overlays, rebuild)
+        if build["kind"] == "overlay":
+            drvs[path] = derivation
+        wired = reached if wired is None else {
+            record: drv for record, drv in wired.items() if reached.get(record) == drv
+        }
     paths = sorted({path for outputs in records.values() for path in outputs.values()})
     info = path_info(paths)
     for path in paths:
@@ -838,12 +916,12 @@ def check_package(rows, overlays=(), rebuild=False):
         if nar[path] != local[path]:
             raise ValueError(f"{path}: NAR bytes differ from the recorded narHash")
     closure = set(path_info(paths, recursive=True))
-    problems = abi(paths, closure)
+    problems, executables = abi(paths, closure)
     if problems:
         raise ValueError("ELF ABI check failed: " + "; ".join(problems[:5]))
-    executed = smoke(next(iter(rows.values())), paths)
+    executed = smoke(next(iter(rows.values())), paths, executables)
     return dict(status="passed", records=records, nar=nar, executed=executed,
-                wired=sorted(wired), rebuilt=rebuild)
+                drvs=drvs, wired=wired or {}, rebuilt=rebuild)
 
 
 def build(request, targets):
@@ -868,7 +946,8 @@ def build(request, targets):
             print(f"{name}: {len(row['nar'])} outputs realised, NAR verified, ELF ABI passed, "
                   + (f"{row['executed']} executables run" if row["executed"]
                      else "no executables in bin/ or libexec/")
-                  + (f", built against {', '.join(row['wired'])}" if row["wired"] else "")
+                  + (f", built against {len(row['wired'])} candidate overlay derivations"
+                     if row["wired"] else "")
                   + (", rebuilt locally" if rebuild else ""), flush=True)
         except (subprocess.CalledProcessError, ValueError, KeyError, OSError) as error:
             reason = (getattr(error, "stderr", "") or str(error)).strip().splitlines()[-1:]
@@ -881,7 +960,16 @@ def status(row):
     return row["status"] if row else "incomplete"
 
 
-def isolated(name, primary, repeat, reverse, wired=()):
+def proven(name, first, dependant, wired):
+    """Every changed overlay record of name is in the dependant's closure as the checked derivation."""
+    return all(
+        (dependant.get("wired") or {}).get(record) is not None
+        and dependant["wired"][record] == (first.get("drvs") or {}).get(record)
+        for record in (wired or {}).get(name, [])
+    )
+
+
+def isolated(name, primary, repeat, reverse, wired=None):
     first, second = primary.get(name), repeat.get(name)
     check6 = status(first)
     if check6 == "passed" and "executed" not in first:
@@ -891,8 +979,7 @@ def isolated(name, primary, repeat, reverse, wired=()):
         "failed" if any(row and row["status"] == "failed" for row in dependants)
         else "incomplete" if not first or not all(dependants)
         else "failed" if first["status"] != "passed"
-        else "incomplete" if name in wired and any(name not in row.get("wired", ())
-                                                   for row in dependants)
+        else "failed" if not all(proven(name, first, row, wired) for row in dependants)
         else "passed"
     )
     if "failed" in (status(first), status(second)):
@@ -911,7 +998,7 @@ def report():
     primary, repeat = (json.loads(os.environ[key] or "{}") for key in ("PRIMARY", "REPEAT"))
     for name in plan["impacted"]:
         for check, status in isolated(name, primary, repeat, plan["reverse"],
-                                      plan.get("wired", [])).items():
+                                      plan.get("wired", {})).items():
             data["results"].append(record(check, name, data["identity"], status))
             row = primary.get(name) or {}
             detail = (f" ({row['reason']})" if check == 6 and row.get("reason")

@@ -1147,6 +1147,33 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect(jobs).toHaveLength(driftedCount)
   expect(mergedPrs.some((row) => row.pr === 28)).toBe(false)
 
+  // An ambiguous dispatch whose run GitHub never created expires after a bounded wait: the slot
+  // is released and the candidate is dispatched again under a new job ID.
+  strictPulls.set(29, strictPull(29, "b"))
+  expect((await event(29, true, 100)).status).toBe(202)
+  expect(await alarmsUntil(async () => jobs.at(-1)?.candidate.pr === 29)).toBe(true)
+  const lost = jobs.pop()!
+  const expire = (attempted: number) =>
+    runInDurableObject(stub(), (_instance, state) => {
+      state.storage.sql.exec(
+        `UPDATE queue SET entry = json_set(json_remove(entry, '$.active.run'), '$.active.poll', 0, '$.active.attempted', ${attempted}) WHERE repo = 100 AND pr = 29`,
+      )
+    })
+  await expire(Date.now() - 60_000)
+  await alarms(3)
+  expect((await entries()).find((row) => row.pr === 29)?.phase).toBe("running")
+  expect(jobs.some((job) => job.candidate.pr === 29)).toBe(false)
+  await expire(Date.now() - 16 * 60_000)
+  expect(
+    await alarmsUntil(async () =>
+      jobs.some((job) => job.candidate.pr === 29 && job.candidate.id !== lost.candidate.id),
+    ),
+  ).toBe(true)
+  await completeLatestJob("requires_approval")
+  expect(
+    await alarmsUntil(async () => (await entries()).find((row) => row.pr === 29)?.phase === "done"),
+  ).toBe(true)
+
   // Gate test 4: post-merge parent/tree mismatch persists merge_halted and stops all subsequent merges
   const pr14Head = `2${"1".repeat(39)}`
   const pr14Tree = `2${"2".repeat(39)}`
