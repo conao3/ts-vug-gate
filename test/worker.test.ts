@@ -139,6 +139,15 @@ beforeAll(() => {
       job.conclusion = "cancelled"
       return new HttpResponse(null, { status: 202 })
     }),
+    http.get(`${actions}/workflows/merge-policy.yml/runs`, ({ request }) => {
+      const headSha = new URL(request.url).searchParams.get("head_sha")
+      return HttpResponse.json({
+        workflow_runs: jobs
+          .map((job, index) => ({ job, id: index + 1 }))
+          .filter(({ job }) => (job.headSha ?? config.MANAGEMENT_SHA) === headSha)
+          .map(({ job, id }) => ({ id, display_title: `Merge policy ${job.candidate.id}` })),
+      })
+    }),
     http.get(`${actions}/runs/:id`, ({ params }) => {
       const id = Number(params.id)
       const job = jobs[id - 1]
@@ -501,7 +510,7 @@ it("only squashes a matching candidate with the inspection App's successful chec
   await expect(withApprovers("[101").approved(merger, candidate, 100)).rejects.toThrow(
     "APPROVER_USER_IDS must be a JSON array",
   )
-  await expect(withApprovers('["sanchoris"]').approved(merger, candidate, 100)).rejects.toThrow()
+  await expect(withApprovers('["not-a-number"]').approved(merger, candidate, 100)).rejects.toThrow()
 
   reviews.push({ ...review, id: 2, state: "DISMISSED" })
   permission = "admin"
@@ -1066,6 +1075,48 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   await completeLatestJob("auto_merge")
   expect(await alarmsUntil(async () => mergedPrs.some((row) => row.pr === 25))).toBe(true)
 
+  // A completed decision from an earlier Worker deploy is not eligible: the candidate is
+  // inspected again under the current MANAGEMENT_SHA before it can merge.
+  strictPulls.set(26, strictPull(26, "d"))
+  expect((await event(26, true, 100)).status).toBe(202)
+  expect(await alarmsUntil(async () => jobs.at(-1)?.candidate.pr === 26)).toBe(true)
+  await completeLatestJob("requires_approval")
+  expect(
+    await alarmsUntil(async () => (await entries()).find((row) => row.pr === 26)?.phase === "done"),
+  ).toBe(true)
+  const decidedCount = jobs.length
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec(
+      `UPDATE queue SET entry = json_set(entry, '$.outcome', 'auto_merge', '$.outcomeManagement', '${sha("e")}', '$.dirty', json('true')) WHERE repo = 100 AND pr = 26`,
+    )
+  })
+  expect(await alarmsUntil(async () => jobs.length > decidedCount)).toBe(true)
+  expect(jobs.at(-1)?.candidate.pr).toBe(26)
+  expect(mergedPrs.some((row) => row.pr === 26)).toBe(false)
+  await completeLatestJob("auto_merge")
+  expect(await alarmsUntil(async () => mergedPrs.some((row) => row.pr === 26))).toBe(true)
+
+  // A dispatch from an earlier deploy without a saved run id is recovered by searching the
+  // management SHA stored with the dispatch, so the slot does not leak.
+  strictPulls.set(27, strictPull(27, "c"))
+  expect((await event(27, true, 100)).status).toBe(202)
+  expect(await alarmsUntil(async () => jobs.at(-1)?.candidate.pr === 27)).toBe(true)
+  const orphan = jobs.at(-1)!
+  const orphanCount = jobs.length
+  orphan.headSha = sha("e")
+  orphan.status = "completed"
+  orphan.conclusion = "success"
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec(
+      `UPDATE queue SET entry = json_set(json_remove(entry, '$.active.run'), '$.active.management', '${sha("e")}', '$.active.poll', 0) WHERE repo = 100 AND pr = 27`,
+    )
+  })
+  expect(await alarmsUntil(async () => jobs.length > orphanCount)).toBe(true)
+  expect(jobs.at(-1)?.candidate.pr).toBe(27)
+  expect(jobs.at(-1)?.candidate.id).not.toBe(orphan.candidate.id)
+  await completeLatestJob("auto_merge")
+  expect(await alarmsUntil(async () => mergedPrs.some((row) => row.pr === 27))).toBe(true)
+
   // Gate test 4: post-merge parent/tree mismatch persists merge_halted and stops all subsequent merges
   const pr14Head = `2${"1".repeat(39)}`
   const pr14Tree = `2${"2".repeat(39)}`
@@ -1091,7 +1142,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
       async () => latestCheck("vug/verified-merge-tree", pr14Head)?.conclusion === "failure",
     ),
   ).toBe(true)
-  expect(mergedPrs).toHaveLength(7)
+  expect(mergedPrs).toHaveLength(9)
 
   // Verify merge_halted persists across Durable Object eviction
   await evictDurableObject(stub())
@@ -1121,7 +1172,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   await alarms(6)
   await completeLatestJob("auto_merge")
   await alarms(6)
-  expect(mergedPrs).toHaveLength(7)
+  expect(mergedPrs).toHaveLength(9)
   expect(
     strictChecks.some(
       (entry) => entry.name === "vug/verified-merge-tree" && entry.head_sha === pr15Head,
@@ -1158,5 +1209,5 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   await completeLatestJob("auto_merge")
   expect(await alarmsUntil(async () => (await stateRows()).halted.length > 0)).toBe(true)
   expect((await stateRows()).halted[0]?.value).toContain("could not be read after 5 attempts")
-  expect(mergedPrs.map((row) => row.pr)).toEqual([10, 11, 12, 21, 22, 25, 14, 23, 15, 24])
+  expect(mergedPrs.map((row) => row.pr)).toEqual([10, 11, 12, 21, 22, 25, 26, 27, 14, 23, 15, 24])
 }, 60_000)
