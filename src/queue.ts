@@ -397,8 +397,9 @@ export class MergeQueue extends DurableObject<Env> {
     return false
   }
 
+  // The dispatch targets a mutable ref, so the run may have started at another commit.
+  // The run name carries the unique job ID, which identifies it regardless of head SHA.
   private async recoverRun(active: Active) {
-    const sha = oid.parse(active.management ?? this.env.MANAGEMENT_SHA)
     const created = encodeURIComponent(`>=${new Date(active.attempted ?? 0).toISOString()}`)
     for (let page = 1; page <= 10; page++) {
       const result = z
@@ -407,7 +408,7 @@ export class MergeQueue extends DurableObject<Env> {
         })
         .parse(
           await this.github.managedRun(
-            `workflows/${workflow}/runs?event=workflow_dispatch&head_sha=${sha}&created=${created}&per_page=100&page=${page}`,
+            `workflows/${workflow}/runs?event=workflow_dispatch&created=${created}&per_page=100&page=${page}`,
           ),
         )
       const run = result.workflow_runs.find(

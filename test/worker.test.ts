@@ -144,7 +144,7 @@ beforeAll(() => {
       return HttpResponse.json({
         workflow_runs: jobs
           .map((job, index) => ({ job, id: index + 1 }))
-          .filter(({ job }) => (job.headSha ?? config.MANAGEMENT_SHA) === headSha)
+          .filter(({ job }) => !headSha || (job.headSha ?? config.MANAGEMENT_SHA) === headSha)
           .map(({ job, id }) => ({ id, display_title: `Merge policy ${job.candidate.id}` })),
       })
     }),
@@ -1116,6 +1116,36 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect(jobs.at(-1)?.candidate.id).not.toBe(orphan.candidate.id)
   await completeLatestJob("auto_merge")
   expect(await alarmsUntil(async () => mergedPrs.some((row) => row.pr === 27))).toBe(true)
+
+  // An ambiguous dispatch whose run started at a different commit of the mutable ref is still
+  // found by the job ID in its run name, so the slot is released with a redeploy notice instead
+  // of leaking.
+  strictPulls.set(28, strictPull(28, "f"))
+  expect((await event(28, true, 100)).status).toBe(202)
+  expect(await alarmsUntil(async () => jobs.at(-1)?.candidate.pr === 28)).toBe(true)
+  const drifted = jobs.at(-1)!
+  const driftedCount = jobs.length
+  drifted.headSha = sha("d")
+  drifted.status = "completed"
+  drifted.conclusion = "success"
+  await runInDurableObject(stub(), (_instance, state) => {
+    state.storage.sql.exec(
+      `UPDATE queue SET entry = json_set(json_remove(entry, '$.active.run'), '$.active.poll', 0) WHERE repo = 100 AND pr = 28`,
+    )
+  })
+  expect(
+    await alarmsUntil(async () => (await entries()).find((row) => row.pr === 28)?.phase === "done"),
+  ).toBe(true)
+  const driftedHead = strictPulls.get(28)!.head
+  expect(
+    await alarmsUntil(async () =>
+      JSON.stringify(latestCheck("vug/merge-policy", driftedHead) ?? {}).includes(
+        "Redeploy the Worker",
+      ),
+    ),
+  ).toBe(true)
+  expect(jobs).toHaveLength(driftedCount)
+  expect(mergedPrs.some((row) => row.pr === 28)).toBe(false)
 
   // Gate test 4: post-merge parent/tree mismatch persists merge_halted and stops all subsequent merges
   const pr14Head = `2${"1".repeat(39)}`

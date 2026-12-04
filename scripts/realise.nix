@@ -11,7 +11,10 @@ let
     if nixpkgs != null then
       nixpkgs
     else
-      builtins.fetchTarball "https://github.com/NixOS/nixpkgs/archive/${r.rev}.tar.gz";
+      builtins.fetchTarball {
+        url = "https://github.com/NixOS/nixpkgs/archive/${r.rev}.tar.gz";
+        sha256 = r.nixpkgs_hash;
+      };
   base = import source {
     inherit (r) system;
     config = {
@@ -21,8 +24,14 @@ let
     overlays = [ ];
   };
   lib = base.lib;
+  put =
+    set: path: value:
+    if path == [ ] then
+      value
+    else
+      set // { ${builtins.head path} = put set.${builtins.head path} (builtins.tail path) value; };
   recipe =
-    pkgs: o:
+    pkgs: prev: o:
     let
       src = pkgs.fetchurl { inherit (o.source) url sha256; };
       patches = map (
@@ -34,7 +43,7 @@ let
       ) o.patches;
     in
     if o.recipe == "nix-package" then
-      (lib.attrByPath o.attr null base).overrideAttrs (old: {
+      (lib.getAttrFromPath o.attr prev).overrideAttrs (old: {
         inherit (o) version;
         inherit src;
         patches = (old.patches or [ ]) ++ patches;
@@ -50,22 +59,19 @@ let
         dontBuild = true;
         installPhase = "runHook preInstall; mkdir -p $out; cp -r . $out; runHook postInstall";
       };
-  pkgs = base.appendOverlays [
-    (
-      final: _:
-      builtins.listToAttrs (
-        map (o: {
-          name = builtins.head o.attr;
-          value = recipe final o;
-        }) r.overlay_packages
-      )
-    )
-  ];
-  drv = lib.attrByPath r.package.attr null pkgs;
+  pkgs = base.appendOverlays (
+    map (o: final: prev: {
+      ${builtins.head o.attr} = put prev.${builtins.head o.attr} (builtins.tail o.attr) (
+        recipe final prev o
+      );
+    }) r.overlay_packages
+  );
+  drv = lib.getAttrFromPath r.package.attr pkgs;
 in
 {
   realised = {
     inherit (drv) drvPath;
+    overlayDrvPaths = map (o: (lib.getAttrFromPath o.attr pkgs).drvPath) r.overlay_packages;
     outputs = builtins.listToAttrs (
       map (output: {
         name = output;

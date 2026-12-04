@@ -8,7 +8,10 @@ import struct
 import subprocess
 import tempfile
 import unittest
+
 from unittest import mock
+
+PINNED = "2786a2a72088ecf32aea5b3ec52099e6a7cff78f"
 
 
 def load_inspect(temp_dir: Path):
@@ -43,7 +46,7 @@ class InspectStarlarkTest(unittest.TestCase):
             output_file.write_text("")
             module = load_inspect(temp_dir)
             identity = {
-                "base_sha": "a" * 40,
+                "base_sha": PINNED,
                 "head_sha": "b" * 40,
                 "tree_oid": "c" * 40,
                 "policy_digest": "d" * 64,
@@ -87,7 +90,7 @@ class InspectStarlarkTest(unittest.TestCase):
                     },
                 ),
             ):
-                module.inspect({"repo": "example/packages", "base_sha": "a" * 40, "head_sha": "b" * 40})
+                module.inspect({"repo": "example/packages", "base_sha": PINNED, "head_sha": "b" * 40})
 
             outputs = {}
             for line in output_file.read_text().splitlines():
@@ -144,7 +147,7 @@ class InspectStarlarkTest(unittest.TestCase):
             }.items():
                 (temp_dir / path).parent.mkdir(parents=True, exist_ok=True)
                 (temp_dir / path).write_text(text)
-            identity = {"base_sha": "a" * 40, "head_sha": "b" * 40, "tree_oid": "c" * 40,
+            identity = {"base_sha": PINNED, "head_sha": "b" * 40, "tree_oid": "c" * 40,
                         "policy_digest": "d" * 64}
             grep = self.sample_record() | {"version": "3.11"}
             grep["build"] = grep["build"] | {"nix_attribute": ["gnugrep"]}
@@ -167,7 +170,7 @@ class InspectStarlarkTest(unittest.TestCase):
                     for check in (3, 4, 5)
                 ]}),
             ):
-                module.inspect({"repo": "example/packages", "base_sha": "a" * 40, "head_sha": "b" * 40})
+                module.inspect({"repo": "example/packages", "base_sha": PINNED, "head_sha": "b" * 40})
             outputs = {}
             for line in output_file.read_text().splitlines():
                 key, value = line.split("=", 1)
@@ -194,7 +197,7 @@ class InspectStarlarkTest(unittest.TestCase):
             module = load_inspect(temp_dir)
             policy_digest = module.hashlib.sha256(module.POLICY.read_bytes()).hexdigest()
             identity = {
-                "base_sha": "a" * 40,
+                "base_sha": PINNED,
                 "head_sha": "b" * 40,
                 "tree_oid": "c" * 40,
                 "policy_digest": policy_digest,
@@ -236,7 +239,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.object(module, "smoke", return_value=1) as smoke,
             ):
                 module.build(
-                    {"base_sha": "a" * 40, "head_sha": "b" * 40, "tree_oid": "c" * 40},
+                    {"base_sha": PINNED, "head_sha": "b" * 40, "tree_oid": "c" * 40},
                     ["hello"],
                 )
 
@@ -266,7 +269,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.object(module, "abi", return_value=[]),
                 mock.patch.object(module, "smoke", return_value=1),
             ):
-                module.build({"base_sha": "a" * 40}, ["hello"])
+                module.build({"base_sha": PINNED}, ["hello"])
             failed = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
             self.assertEqual(failed["hello"]["status"], "failed")
             self.assertIn("NAR bytes differ", failed["hello"]["reason"])
@@ -277,7 +280,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.object(module, "dump_hash", return_value=nar),
                 mock.patch.object(module, "abi", return_value=["libfoo.so.1 is not found"]),
             ):
-                module.build({"base_sha": "a" * 40}, ["hello"])
+                module.build({"base_sha": PINNED}, ["hello"])
             failed = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
             self.assertIn("ELF ABI check failed", failed["hello"]["reason"])
 
@@ -289,7 +292,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.object(module, "abi", return_value=[]),
                 mock.patch.object(module, "smoke", side_effect=smoke_failure),
             ):
-                module.build({"base_sha": "a" * 40}, ["hello"])
+                module.build({"base_sha": PINNED}, ["hello"])
             failed = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
             self.assertEqual(failed["hello"], {"status": "failed", "reason": "hello: exit 127"})
 
@@ -301,7 +304,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 mock.patch.object(module, "abi", return_value=[]),
                 mock.patch.object(module, "smoke", return_value=1),
             ):
-                module.build({"base_sha": "a" * 40}, ["hello"])
+                module.build({"base_sha": PINNED}, ["hello"])
             rebuilt = json.loads(output_file.read_text().splitlines()[-1].split("=", 1)[1])
             self.assertTrue(rebuilt["hello"]["rebuilt"])
             self.assertIn(("build", "--no-link", "--rebuild", "--max-jobs", "auto",
@@ -504,7 +507,7 @@ class IsolatedChecksTest(unittest.TestCase):
         return {
             "kind": "overlay",
             "recipe": "nix-package",
-            "nixpkgs_rev": "a" * 40,
+            "nixpkgs_rev": PINNED,
             "nix_system": "x86_64-linux",
             "nix_attribute": ["hello"],
             "outputs": ["out"],
@@ -532,17 +535,33 @@ class IsolatedChecksTest(unittest.TestCase):
             calls.append((args, builds))
             if args[0] == "eval":
                 return json.dumps({"drvPath": "/nix/store/" + "a" * 32 + "-curl.drv",
+                                   "overlayDrvPaths": [hello],
                                    "outputs": {"bin": "/nix/store/" + "b" * 32 + "-curl-bin"}})
             return ""
+
+        hello = "/nix/store/" + "c" * 32 + "-hello.drv"
+        requisites = mock.Mock(stdout=hello + "\n")
 
         store = re.compile(r"/nix/store/[a-z0-9]{32}-[A-Za-z0-9+._?=-]+")
         with (
             mock.patch.object(self.module, "nix", side_effect=fake_nix),
             mock.patch.object(self.module, "STORE_PATH", store),
+            mock.patch.object(self.module, "command", return_value=requisites) as command,
         ):
-            paths = self.module.resolve(dependant, [build | {"package": "hello"}], rebuild=True)
+            paths, wired = self.module.resolve(dependant, [build | {"package": "hello"}], rebuild=True)
+            self.assertEqual(wired, {"hello"})
+            command.assert_called_once_with("nix-store", "--query", "--requisites",
+                                            "/nix/store/" + "a" * 32 + "-curl.drv",
+                                            capture_output=True, text=True)
+            requisites.stdout = "/nix/store/" + "d" * 32 + "-other.drv\n"
+            first = list(calls)
+            calls.clear()
+            _, unwired = self.module.resolve(dependant, [build | {"package": "hello"}])
+            self.assertEqual(unwired, set())
         self.assertEqual(paths, {"bin": "/nix/store/" + "b" * 32 + "-curl-bin"})
-        evaluate, realise, rebuild = calls
+        evaluate, realise, rebuild = first
+        self.assertEqual(json.loads(evaluate[0][-2])["nixpkgs_hash"],
+                         json.loads(self.module.NIXPKGS.read_text())["revisions"][PINNED])
         self.assertNotIn("--expr", evaluate[0])
         self.assertEqual(evaluate[0][:5], ("eval", "--impure", "--json", "--file", self.module.REALISE))
         self.assertEqual(evaluate[0][-1], "realised")
@@ -558,7 +577,7 @@ class IsolatedChecksTest(unittest.TestCase):
 { ... }:
 let
   lib = {
-    attrByPath = path: default: set: builtins.foldl' (s: k: s.${k}) set path;
+    getAttrFromPath = path: set: builtins.foldl' (s: k: s.${k}) set path;
     last = list: builtins.elemAt list (builtins.length list - 1);
   };
   base = {
@@ -596,7 +615,7 @@ in base
         value = {
             "version": "2.12.2",
             "build": {"kind": "overlay", "recipe": "unpack-elf", "nix_system": "x86_64-linux",
-                      "nixpkgs_rev": "a" * 40, "nix_attribute": ["hello"], "outputs": ["out"]},
+                      "nixpkgs_rev": PINNED, "nix_attribute": ["hello"], "outputs": ["out"]},
             "source": {"url": "https://ftp.gnu.org/gnu/hello/hello-2.12.2.tar.gz", "sha256": "5" * 64},
             "patches": [{"file": "fix.patch", "sha256": digest}],
         }
@@ -614,13 +633,14 @@ in base
                 "version": "1", "source": {"url": "https://zlib.net/zlib-1.tar.gz", "sha256": "5" * 64},
                 "patches": [],
                 "build": {"kind": "overlay", "recipe": "nix-package", "nix_system": "x86_64-linux",
-                          "nixpkgs_rev": "a" * 40, "nix_attribute": ["zlib"], "outputs": ["out"]},
+                          "nixpkgs_rev": PINNED, "nix_attribute": ["zlib"], "outputs": ["out"]},
             },
             "packages/zl/zlib/versions/0.star": {"build": {"kind": "overlay"}},
         }
-        wired = self.module.candidate_overlays(
-            records, {"packages/zl/zlib/versions/1.star"}, {"zlib": ["curl", "git"]}, root
-        )
+        base = {"packages/zl/zlib/versions/0.star": {"build": {"kind": "overlay"}},
+                "packages/zl/zlib/versions/1.star": {**records["packages/zl/zlib/versions/1.star"],
+                                                     "version": "0"}}
+        wired = self.module.candidate_overlays(records, base, {"zlib": ["curl", "git"]}, root)
         self.assertEqual(sorted(wired), ["curl", "git"])
         self.assertEqual([row["package"] for row in wired["curl"]], ["zlib"])
         self.assertEqual(wired["curl"][0]["nix_attribute"], ["zlib"])
@@ -657,6 +677,122 @@ TEXT = 'load("//lib/string.star", "s")'
             self.module.dump_hash("/nix/store/" + "0" * 32 + "-missing")
         self.assertTrue(error.exception.returncode)
         self.assertTrue(error.exception.stderr)
+
+    def test_unpinned_nixpkgs_rev_is_rejected_before_nix(self):
+        forged = "f" * 40
+        build = self.overlay_build() | {"nixpkgs_rev": forged, "patches": []}
+        with mock.patch.object(self.module, "nix", side_effect=AssertionError("nix ran")) as nix:
+            with self.assertRaisesRegex(ValueError, "not pinned"):
+                self.module.nix_output("packages/he/hello/versions/1.star", build)
+            with self.assertRaisesRegex(ValueError, "not pinned"):
+                self.module.resolve(build)
+            with self.assertRaisesRegex(ValueError, "not pinned"):
+                self.module.resolve(build | {"kind": "nix-output"})
+            with self.assertRaisesRegex(ValueError, "not pinned"):
+                self.module.smoke(build, ["/nix/store/" + "a" * 32 + "-hello"])
+            nix.assert_not_called()
+        self.assertEqual(self.module.nix_output("packages/he/hello/versions/1.star",
+                                                build | {"nixpkgs_rev": PINNED})["nixpkgs_rev"], PINNED)
+
+    def test_dependency_graph_keeps_base_edges(self):
+        record = lambda *deps: {"dependencies": {"build": list(deps)}}
+        base = {"packages/cu/curl/versions/1.star": record("zlib"),
+                "packages/gi/git/versions/1.star": record("zlib")}
+        candidate = {"packages/cu/curl/versions/1.star": record(),
+                     "packages/zl/zlib/versions/1.star": record()}
+        graph = self.module.dependency_graph(candidate, base)
+        self.assertEqual(graph, {"curl": {"zlib"}, "zlib": set()})
+        self.assertEqual(self.module.reverse_dependencies(graph, ["zlib"]), {"zlib": ["curl"]})
+
+    @unittest.skipUnless(shutil.which("nix"), "needs nix")
+    def test_overlay_wires_dependants_and_nested_attributes(self):
+        nixpkgs = self.root / "wired-nixpkgs"
+        self.write(nixpkgs / "default.nix", b"""
+{ ... }:
+let
+  lib = {
+    getAttrFromPath = path: set: builtins.foldl' (s: k: s.${k}) set path;
+    last = list: builtins.elemAt list (builtins.length list - 1);
+  };
+  mk = name: attrs: derivation ({
+    inherit name;
+    system = builtins.currentSystem;
+    builder = "/bin/sh";
+    args = [ "-c" "echo > $out" ];
+  } // attrs) // {
+    overrideAttrs = f: mk name (attrs // { marker = (f attrs).version; });
+  };
+  fix = f: let x = f x; in x;
+  make = overlays: fix (final: builtins.foldl' (acc: o: acc // o final acc) (top final) overlays);
+  top = final: {
+    inherit lib;
+    fetchurl = args: args.url;
+    zlib = mk "zlib" { };
+    curl = mk "curl" { zlib = final.zlib; };
+    sed = mk "sed" { };
+    python3Packages = { foo = mk "foo" { }; bar = mk "bar" { dep = final.python3Packages.foo; }; };
+    appendOverlays = make;
+  };
+in make [ ]
+""")
+        def evaluate(package, overlays):
+            dependant = self.overlay_build() | {"kind": "nix-output", "nix_attribute": package}
+            request = self.module.realise_request(dependant, overlays)
+            result = subprocess.run(
+                ["nix", "--extra-experimental-features", "nix-command", "eval", "--impure", "--json",
+                 "--file", str(self.module.REALISE), "--argstr", "request", json.dumps(request),
+                 "--arg", "nixpkgs", str(nixpkgs), "realised"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            value = json.loads(result.stdout)
+            closure = subprocess.run(["nix-store", "--query", "--requisites", value["drvPath"]],
+                                     capture_output=True, text=True, check=True).stdout.split()
+            return value, closure
+
+        zlib = self.overlay_build() | {"nix_attribute": ["zlib"], "patches": [], "version": "9"}
+        foo = zlib | {"nix_attribute": ["python3Packages", "foo"]}
+        curl, closure = evaluate(["curl"], [zlib, foo])
+        self.assertIn(curl["overlayDrvPaths"][0], closure)
+        sed, closure = evaluate(["sed"], [zlib])
+        self.assertNotIn(sed["overlayDrvPaths"][0], closure)
+        bar, closure = evaluate(["python3Packages", "bar"], [zlib, foo])
+        self.assertIn(bar["overlayDrvPaths"][1], closure)
+        plain, _ = evaluate(["python3Packages", "foo"], [])
+        self.assertNotIn(plain["drvPath"], closure)
+
+    @unittest.skipUnless(shutil.which("sh"), "needs sh")
+    def test_dump_hash_drains_stderr(self):
+        script = self.write(self.root / "bin" / "nix-store",
+                            b"#!/bin/sh\nhead -c 4000000 /dev/zero >&2\nprintf data\n")
+        script.chmod(0o755)
+        path = f"{script.parent}:{os.environ['PATH']}"
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            digest = self.module.dump_hash("/nix/store/" + "0" * 32 + "-x")
+        self.assertEqual(digest, "sha256-" + __import__("base64").b64encode(
+            __import__("hashlib").sha256(b"data").digest()).decode())
+
+    def test_starlark_escapes_and_unused_files(self):
+        candidate = self.root / "escapes"
+        self.write(candidate / "lib/release.star", b"def source(): pass\n")
+        self.write(candidate / "lib/other.star", b"def other(): pass\n")
+        self.assertIsNone(self.module.loads(self.write(candidate / "r.star", b"load(r'//lib/x.star', 'a')\n")))
+        self.assertIsNone(self.module.loads(self.write(candidate / "e.star", b"load('//lib/\\x41.star', 'a')\n")))
+        self.write(candidate / "packages/he/hello/versions/1.star", b"load('//packages/he/hello/helper.star', 'h')\n")
+        self.write(candidate / "packages/he/hello/helper.star", b"load('//lib/release.star', 's')\n")
+        self.write(candidate / "packages/gr/grep/versions/1.star", b"X = 1\n")
+        self.write(candidate / "packages/gr/grep/unused.star", b"load(\n")
+        self.write(candidate / "packages/se/sed/versions/1.star", b"load('//lib/other.star', 'o')\n")
+        self.assertEqual(self.module.lib_importers([{"path": "lib/release.star"}], [candidate]), {"hello"})
+
+    def test_malformed_elf_fails_abi(self):
+        broken = self.write(self.root / "out" / "bin" / "broken", b"\x7fELF\x02\x01" + b"\0" * 10)
+        with self.assertRaisesRegex(ValueError, "unparseable ELF"):
+            self.module.elf(str(broken))
+        self.assertIsNone(self.module.elf(str(self.write(self.root / "out" / "bin" / "script", b"#!/bin/sh\n"))))
+        problems = self.module.abi([str(self.root / "out")], set())
+        self.assertTrue(any("unparseable ELF" in problem for problem in problems), problems)
+
 
 if __name__ == "__main__":
     unittest.main()

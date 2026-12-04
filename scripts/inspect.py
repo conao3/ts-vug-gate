@@ -10,10 +10,14 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
+import urllib.parse
 
 TEMP = Path(os.environ["RUNNER_TEMP"])
 OBJECTS = TEMP / "objects.git"
 POLICY = Path("policy/provenance.json")
+NIXPKGS = Path("policy/nixpkgs.json")
+SRI_SHA256 = re.compile(r"sha256-[A-Za-z0-9+/]{43}=")
 REALISE = Path(__file__).resolve().with_name("realise.nix")
 SMOKE = Path(__file__).resolve().with_name("smoke.nix")
 VUG = TEMP / "vug/bin/vug"
@@ -166,7 +170,8 @@ def affected_from_changes(changes):
 def loads(path):
     """Modules named by the Starlark `load` statements of a file, or None when it cannot be parsed."""
     try:
-        tree = ast.parse(path.read_text(), filename=str(path))
+        text = path.read_text()
+        tree = ast.parse(text, filename=str(path))
     except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
         return None
     modules = []
@@ -174,6 +179,10 @@ def loads(path):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "load":
             if not node.args or not isinstance(node.args[0], ast.Constant) \
                     or not isinstance(node.args[0].value, str):
+                return None
+            # Python and Starlark differ on string prefixes and escapes; accept only plain literals.
+            literal = ast.get_source_segment(text, node.args[0]) or ""
+            if literal[:1] not in ("'", '"') or "\\" in literal:
                 return None
             modules.append(node.args[0].value)
     return modules
@@ -186,36 +195,44 @@ def load_target(directory, target):
 
 
 def lib_importers(changes, roots):
-    """Packages whose Starlark files load a changed lib/*.star module, directly or through lib."""
+    """Packages whose record files load a changed lib/*.star module, directly or transitively.
+
+    Only files reachable from package and version records are read, so unused .star files are
+    ignored; a reachable file that cannot be parsed counts as loading every changed module.
+    """
     changed = {
         change["path"]
         for change in changes
         if change["path"].startswith("lib/") and change["path"].endswith(".star")
     }
+    importers = set()
     if not changed:
-        return set()
-    lib_loads = {}
-    package_loads = {}
+        return importers
     for root in roots:
-        files = [*sorted(root.glob("lib/*.star")), *sorted(root.glob("packages/*/*/**/*.star"))]
-        for file in files:
+        cache = {}
+
+        def targets(relative):
+            if relative not in cache:
+                file = root / relative
+                found = loads(file) if file.is_file() else []
+                cache[relative] = None if found is None else {
+                    load_target(posixpath.dirname(relative), target) for target in found
+                }
+            return cache[relative]
+
+        for file in sorted(root.glob("packages/*/*/**/*.star")):
             relative = file.relative_to(root).as_posix()
-            name = relative if relative.startswith("lib/") else package_of(relative)
-            if not name:
+            if not RECORD_FILE.fullmatch(relative):
                 continue
-            targets = loads(file)
-            resolved = changed if targets is None else {
-                load_target(posixpath.dirname(relative), target) for target in targets
-            }
-            graph = lib_loads if relative.startswith("lib/") else package_loads
-            graph.setdefault(name, set()).update(resolved)
-    closure = set(changed)
-    while True:
-        more = {name for name, targets in lib_loads.items() if targets & closure} - closure
-        if not more:
-            break
-        closure |= more
-    return {name for name, targets in package_loads.items() if targets & closure}
+            seen, queue = {relative}, [relative]
+            while queue:
+                found = targets(queue.pop())
+                if found is None or found & changed:
+                    importers.add(package_of(relative))
+                    break
+                queue.extend(found - seen)
+                seen |= found
+    return importers
 
 
 def build_dependencies(records):
@@ -226,6 +243,15 @@ def build_dependencies(records):
             continue
         dependencies = value.get("dependencies") or {}
         graph.setdefault(match[1], set()).update(dependencies.get("build") or [])
+    return graph
+
+
+def dependency_graph(records, base_records):
+    """Build dependencies of candidate packages, keeping edges that exist only in the base tree."""
+    graph = build_dependencies(records)
+    for package, dependencies in build_dependencies(base_records).items():
+        if package in graph:
+            graph[package] |= dependencies
     return graph
 
 
@@ -246,6 +272,21 @@ def reverse_dependencies(graph, names):
     return result
 
 
+def nixpkgs_hash(rev):
+    """The pinned narHash of a trusted nixpkgs revision; any other revision is rejected before Nix runs.
+
+    GitHub serves fork-network commits under NixOS/nixpkgs URLs, so a candidate must not choose
+    the nixpkgs source: only revisions pinned with their hash in policy/nixpkgs.json are used.
+    """
+    data = json.loads(NIXPKGS.read_text())
+    revisions = data.get("revisions") if isinstance(data, dict) and data.get("schema_version") == 1 else None
+    value = revisions.get(rev) if isinstance(revisions, dict) and isinstance(rev, str) else None
+    if not isinstance(rev, str) or not HEX.fullmatch(rev) or not isinstance(value, str) \
+            or not SRI_SHA256.fullmatch(value):
+        raise ValueError(f"nixpkgs_rev {rev} is not pinned in {NIXPKGS}")
+    return value
+
+
 def nix_output(path, build):
     if not isinstance(build, dict) or build.get("kind") not in ("nix-output", "overlay"):
         raise ValueError(f"{path}: unsupported build kind")
@@ -260,6 +301,7 @@ def nix_output(path, build):
         or not all(isinstance(name, str) and OUTPUT.fullmatch(name) for name in outputs)
     ):
         raise ValueError(f"{path}: invalid {build.get('kind')} record")
+    nixpkgs_hash(build["nixpkgs_rev"])
     return dict(
         kind="nix-output",
         nixpkgs_rev=build["nixpkgs_rev"],
@@ -308,29 +350,34 @@ def plan_record(path, value, root):
     return nix_output(path, value["build"])
 
 
-def candidate_overlays(records, changed, reverse, root):
-    """Changed overlay records of each impacted package that its dependants are built against."""
+def candidate_overlays(records, base_records, reverse, root):
+    """Overlay records whose evaluated value changed, which each dependant is built against.
+
+    The comparison uses evaluated records, so a version whose output changed through a shared
+    lib/ helper is wired in as well as a directly edited one.
+    """
     wired = {}
     for name, dependants in reverse.items():
         rows = [
             overlay(path, value, root) | dict(package=name)
             for path, value in sorted(records.items())
-            if path in changed and (match := VERSION_RECORD.fullmatch(path)) and match[1] == name
+            if (match := VERSION_RECORD.fullmatch(path)) and match[1] == name
+            and value != base_records.get(path)
             and isinstance(value, dict) and isinstance(value.get("build"), dict)
             and value["build"].get("kind") == "overlay"
         ]
         for dependant in dependants:
             wired.setdefault(dependant, []).extend(rows)
     for dependant, rows in wired.items():
-        heads = [row["nix_attribute"][0] for row in rows]
-        if len(heads) != len(set(heads)):
+        attributes = [tuple(row["nix_attribute"]) for row in rows]
+        if len(attributes) != len(set(attributes)):
             raise ValueError(f"{dependant}: several changed overlay records share one attribute")
     return wired
 
 
-def nix_plan(identity, targets, records, root=None, changed=(), reverse=None):
+def nix_plan(identity, targets, records, root=None, base_records=None, reverse=None):
     root = root or TEMP / "candidate"
-    wired = candidate_overlays(records, set(changed), reverse or {}, root)
+    wired = candidate_overlays(records, base_records or {}, reverse or {}, root)
     plan = {}
     for name in targets:
         rows = {
@@ -438,7 +485,7 @@ def inspect(request):
     print(f"Check 2 / {scope['Scope']}")
     if importers:
         print(f"Shared lib importers: {', '.join(sorted(importers))}")
-    reverse = reverse_dependencies(build_dependencies(records), impacted)
+    reverse = reverse_dependencies(dependency_graph(records, base_records), impacted)
     plan = sorted(set(impacted).union(*reverse.values()) if reverse else impacted)
     targets, wired = [], []
     if (
@@ -447,8 +494,7 @@ def inspect(request):
     ):
         if plan and len(plan) <= LIMIT:
             try:
-                wired = nix_plan(identity, plan, records,
-                                 changed=[change["path"] for change in changes],
+                wired = nix_plan(identity, plan, records, base_records=base_records,
                                  reverse=reverse)
                 targets = plan
             except (KeyError, TypeError, ValueError, OSError) as error:
@@ -483,6 +529,7 @@ def realise_request(build, overlays=()):
     """The JSON request scripts/realise.nix reads; candidate data never becomes Nix code."""
     return dict(
         rev=build["nixpkgs_rev"],
+        nixpkgs_hash=nixpkgs_hash(build["nixpkgs_rev"]),
         system=build["nix_system"],
         allow_unfree=False,
         permitted_insecure=[],
@@ -509,16 +556,22 @@ def evaluate(request):
 
 
 def resolve(build, overlays=(), rebuild=False):
-    """Realise one record; candidate overlays and overlaid dependants build in the sandbox."""
+    """Realise one record; candidate overlays and overlaid dependants build in the sandbox.
+
+    Returns the output paths and the candidate packages whose overlaid derivations are in the
+    derivation closure of this record.
+    """
     local = build["kind"] == "overlay" or bool(overlays)
     if local:
         rows = [*overlays, *([build] if build["kind"] == "overlay" else [])]
         result = evaluate(realise_request(build, rows))
         paths, derivation = result["outputs"], result["drvPath"]
+        overlay_drvs = result["overlayDrvPaths"][:len(overlays)]
     else:
+        pin = urllib.parse.quote(nixpkgs_hash(build["nixpkgs_rev"]), safe="")
         system = json.dumps(build["nix_system"])
-        installable = (f"github:NixOS/nixpkgs/{build['nixpkgs_rev']}#legacyPackages.{system}."
-                       f"{attribute_path(build)}")
+        installable = (f"github:NixOS/nixpkgs/{build['nixpkgs_rev']}?narHash={pin}"
+                       f"#legacyPackages.{system}.{attribute_path(build)}")
         paths = {
             output: json.loads(nix("eval", "--json", f"{installable}.{json.dumps(output)}.outPath"))
             for output in build["outputs"]
@@ -531,6 +584,16 @@ def resolve(build, overlays=(), rebuild=False):
                                    or not STORE_PATH.fullmatch(derivation)
                                    or not derivation.endswith(".drv")):
         raise ValueError(f"Invalid derivation for {attribute_path(build)}")
+    wired = set()
+    if overlays:
+        if len(overlay_drvs) != len(overlays) or not all(
+            isinstance(drv, str) and STORE_PATH.fullmatch(drv) and drv.endswith(".drv")
+            for drv in overlay_drvs
+        ):
+            raise ValueError(f"Invalid overlay derivations for {attribute_path(build)}")
+        requisites = set(command("nix-store", "--query", "--requisites", derivation,
+                                 capture_output=True, text=True).stdout.split())
+        wired = {row["package"] for row, drv in zip(overlays, overlay_drvs) if drv in requisites}
     if local:
         nix("build", "--no-link", "--max-jobs", "auto",
             f"{derivation}^{','.join(build['outputs'])}", builds=True)
@@ -539,12 +602,13 @@ def resolve(build, overlays=(), rebuild=False):
     if rebuild:
         nix("build", "--no-link", "--rebuild", "--max-jobs", "auto",
             f"{derivation}^{','.join(build['outputs'])}", builds=True)
-    return paths
+    return paths, wired
 
 
 def smoke(build, paths):
     """Check 6 execution: run every bin/* executable of the outputs in the Nix sandbox."""
-    request = dict(rev=build["nixpkgs_rev"], system=build["nix_system"], paths=sorted(paths))
+    request = dict(rev=build["nixpkgs_rev"], nixpkgs_hash=nixpkgs_hash(build["nixpkgs_rev"]),
+                   system=build["nix_system"], paths=sorted(paths))
     derivation = json.loads(nix("eval", "--impure", "--json", "--file", SMOKE,
                                 "--argstr", "request", json.dumps(request), "drvPath"))
     if not isinstance(derivation, str) or not STORE_PATH.fullmatch(derivation):
@@ -588,15 +652,17 @@ def path_info(paths, recursive=False):
 def dump_hash(path):
     digest = hashlib.sha256()
     args = ["nix-store", "--dump", path]
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+    with tempfile.TemporaryFile() as errors, \
+            subprocess.Popen(args, stdout=subprocess.PIPE, stderr=errors) as process:
         try:
             for chunk in iter(lambda: process.stdout.read(1 << 20), b""):
                 digest.update(chunk)
         except BaseException:
             process.kill()
             raise
-        stderr = process.stderr.read().decode(errors="replace")
         returncode = process.wait()
+        errors.seek(0)
+        stderr = errors.read().decode(errors="replace")
     if returncode:
         raise subprocess.CalledProcessError(returncode, args, stderr=stderr)
     return "sha256-" + base64.b64encode(digest.digest()).decode()
@@ -607,23 +673,25 @@ DT_NEEDED, DT_STRTAB, DT_SONAME, DT_RPATH, DT_RUNPATH = 1, 5, 14, 15, 29
 
 
 def elf(path):
-    """Read PT_INTERP and the DT_NEEDED, DT_SONAME, DT_RPATH and DT_RUNPATH entries."""
+    """Read PT_INTERP and the DT_NEEDED, DT_SONAME, DT_RPATH and DT_RUNPATH entries.
+
+    Returns None for a file that is not ELF and raises ValueError for a malformed ELF object.
+    """
     try:
         return parse_elf(path)
-    except (struct.error, IndexError, UnicodeDecodeError):
-        return None
+    except (struct.error, IndexError, UnicodeDecodeError, OSError, ValueError) as error:
+        raise ValueError(f"{path}: unparseable ELF object ({error})") from None
 
 
 def parse_elf(path):
-    try:
-        with open(path, "rb") as file:
-            if file.read(4) != b"\x7fELF":
-                return None
-            file.seek(0)
-            data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-    except (OSError, ValueError):
-        return None
+    with open(path, "rb") as file:
+        if file.read(4) != b"\x7fELF":
+            return None
+        file.seek(0)
+        data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
     with data:
+        if data[4] not in (1, 2) or data[5] not in (1, 2):
+            raise ValueError("unknown ELF class or byte order")
         wide, endian = data[4] == 2, "<" if data[5] == 1 else ">"
         header = struct.unpack_from(endian + ("HHIQQQIHHH" if wide else "HHIIIIIHHH"), data, 16)
         phoff, phentsize, phnum = header[4], header[8], header[9]
@@ -653,6 +721,8 @@ def parse_elf(path):
                      if strtab is not None and kind == PT_LOAD and vaddr <= strtab < vaddr + length),
                     None)
         if base is None:
+            if entries:
+                raise ValueError("DT_STRTAB is outside every PT_LOAD segment")
             return info
 
         def string(offset):
@@ -711,7 +781,11 @@ def process_unit(executable, info, closure):
             if store_root(real) not in closure:
                 problems.append(f"{executable}: {name} resolves outside the closure ({real})")
                 continue
-            library = elf(real)
+            try:
+                library = elf(real)
+            except ValueError as error:
+                problems.append(f"{executable}: {error}")
+                continue
             if not library:
                 problems.append(f"{executable}: {real} is not an ELF object")
                 continue
@@ -733,7 +807,11 @@ def abi(outputs, closure):
                 path = os.path.join(directory, file)
                 if os.path.islink(path) or not os.path.isfile(path):
                     continue
-                info = elf(path)
+                try:
+                    info = elf(path)
+                except ValueError as error:
+                    problems.append(str(error))
+                    continue
                 if not info:
                     continue
                 for entry in info["rpath"] + info["runpath"]:
@@ -746,8 +824,10 @@ def abi(outputs, closure):
 
 def check_package(rows, overlays=(), rebuild=False):
     records, nar, local = {}, {}, {}
+    wired = {row["package"] for row in overlays}
     for path, build in sorted(rows.items()):
-        records[path] = resolve(build, overlays, rebuild)
+        records[path], reached = resolve(build, overlays, rebuild)
+        wired &= reached
     paths = sorted({path for outputs in records.values() for path in outputs.values()})
     info = path_info(paths)
     for path in paths:
@@ -763,7 +843,7 @@ def check_package(rows, overlays=(), rebuild=False):
         raise ValueError("ELF ABI check failed: " + "; ".join(problems[:5]))
     executed = smoke(next(iter(rows.values())), paths)
     return dict(status="passed", records=records, nar=nar, executed=executed,
-                wired=sorted({row["package"] for row in overlays}), rebuilt=rebuild)
+                wired=sorted(wired), rebuilt=rebuild)
 
 
 def build(request, targets):
@@ -786,7 +866,8 @@ def build(request, targets):
                                           manifest.get("overlays", {}).get(name, []), rebuild)
             row = results[name]
             print(f"{name}: {len(row['nar'])} outputs realised, NAR verified, ELF ABI passed, "
-                  f"{row['executed']} executables run"
+                  + (f"{row['executed']} executables run" if row["executed"]
+                     else "no executables in bin/ or libexec/")
                   + (f", built against {', '.join(row['wired'])}" if row["wired"] else "")
                   + (", rebuilt locally" if rebuild else ""), flush=True)
         except (subprocess.CalledProcessError, ValueError, KeyError, OSError) as error:
@@ -833,7 +914,9 @@ def report():
                                       plan.get("wired", [])).items():
             data["results"].append(record(check, name, data["identity"], status))
             row = primary.get(name) or {}
-            detail = f" ({row['reason']})" if check == 6 and row.get("reason") else ""
+            detail = (f" ({row['reason']})" if check == 6 and row.get("reason")
+                      else " (no executables in bin/ or libexec/)"
+                      if check == 6 and row.get("executed") == 0 else "")
             print(f"Check {check} / {name} / {status}{detail}")
     if any(row["check"] == 1 and row["status"] == "failed" for row in data["results"]):
         decision = "reject"
