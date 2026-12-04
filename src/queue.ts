@@ -49,6 +49,7 @@ const entrySchema = z.object({
   superseded: z.object({ head: oid, checkId: id }).optional(),
   staleVerified: z.object({ head: oid, checkId: id }).optional(),
   outcome: decisionSchema.optional(),
+  outcomeManagement: oid.optional(),
   review: z.string().optional(),
   managementShaMismatch: z.boolean().optional(),
   mergePending: z.boolean().optional(),
@@ -397,7 +398,7 @@ export class MergeQueue extends DurableObject<Env> {
   }
 
   private async recoverRun(active: Active) {
-    const sha = oid.parse(this.env.MANAGEMENT_SHA)
+    const sha = oid.parse(active.management ?? this.env.MANAGEMENT_SHA)
     const created = encodeURIComponent(`>=${new Date(active.attempted ?? 0).toISOString()}`)
     for (let page = 1; page <= 10; page++) {
       const result = z
@@ -501,6 +502,7 @@ export class MergeQueue extends DurableObject<Env> {
         phase: "waiting_for_sync",
         active: undefined,
         outcome: undefined,
+        outcomeManagement: undefined,
         managementShaMismatch: undefined,
         verifiedCheckId: undefined,
         staleVerified: entry.verifiedCheckId
@@ -527,6 +529,7 @@ export class MergeQueue extends DurableObject<Env> {
       phase: entry.candidate ? "done" : "inactive",
       active: undefined,
       outcome,
+      outcomeManagement: entry.candidate ? this.env.MANAGEMENT_SHA : undefined,
       review: outcome ? entry.active?.review : undefined,
       managementShaMismatch,
       dirty: entry.dirty || entry.candidate !== null,
@@ -646,6 +649,29 @@ export class MergeQueue extends DurableObject<Env> {
       this.save({ ...stale, staleVerified: undefined })
       return TICK
     }
+    const outdated = entries.find(
+      (entry) =>
+        entry.phase === "done" &&
+        entry.candidate &&
+        entry.outcomeManagement !== this.env.MANAGEMENT_SHA,
+    )
+    if (outdated) {
+      this.save({
+        ...outdated,
+        phase: "waiting",
+        outcome: undefined,
+        outcomeManagement: undefined,
+        review: undefined,
+        managementShaMismatch: undefined,
+        verifiedCheckId: undefined,
+        staleVerified: outdated.verifiedCheckId
+          ? { head: outdated.head, checkId: outdated.verifiedCheckId }
+          : outdated.staleVerified,
+        mergePending: false,
+        dirty: true,
+      })
+      return TICK
+    }
     const notice = entries.find((entry) => entry.dirty)
     if (notice) {
       const target = this.github.mergeTarget(notice.target)
@@ -653,6 +679,7 @@ export class MergeQueue extends DurableObject<Env> {
       const eligible =
         notice.phase === "done" &&
         candidate &&
+        notice.outcomeManagement === this.env.MANAGEMENT_SHA &&
         (notice.outcome === "auto_merge" || (target && notice.outcome === "requires_approval"))
       let mergeBranchMatches = false
       let latest: Snapshot | undefined
