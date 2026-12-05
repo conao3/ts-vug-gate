@@ -120,7 +120,8 @@ HTTP = build_opener(NoRedirect())
 
 
 def request_http(method, url, headers=None, data=None):
-    request = Request(url, data=data, headers=headers or {}, method=method)
+    merged = {"User-Agent": "vug-gate-publish/1.0", **(headers or {})}
+    request = Request(url, data=data, headers=merged, method=method)
     try:
         with HTTP.open(request, timeout=60) as response:
             return response.status, response.headers, response.read() if method == "GET" else b""
