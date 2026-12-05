@@ -587,6 +587,25 @@ export class MergeQueue extends DurableObject<Env> {
       }
       await this.github.verifyMergedCommit(target, attempt.candidate, sha)
       console.log(JSON.stringify({ event: "merge_verified", ...detail, sha }))
+      if (
+        !this.isMergeHalted() &&
+        this.env.PUBLISH_REPO_ID &&
+        Number(this.env.PUBLISH_REPO_ID) === attempt.target.repo_id
+      ) {
+        try {
+          await this.github.dispatchPublish(attempt.target, attempt.candidate, sha)
+          console.log(JSON.stringify({ event: "publish_dispatched", ...detail, sha }))
+        } catch (error) {
+          console.log(
+            JSON.stringify({
+              event: "publish_dispatch_failed",
+              ...detail,
+              sha,
+              error: String(error),
+            }),
+          )
+        }
+      }
       this.clearAttempt(attempt)
       this.markDirty(attempt)
       return TICK

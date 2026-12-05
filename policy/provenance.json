@@ -2,11 +2,15 @@
   "schema_version": 1,
   "nixpkgs_commit": "643809054d65fdd466a63e3155b8c498cb483c04",
   "new_package_sources": {
+    "brave": ["https://github.com/brave/brave-browser/releases/download/"],
     "unibilium": ["https://github.com/neovim/unibilium/archive/"],
     "which": ["https://ftp.gnu.org/gnu/which/"]
   },
   "approved_sources": {},
   "redirect_sources": {
+    "brave": [
+      "https://release-assets.githubusercontent.com/github-production-release-asset/110178895/"
+    ],
     "unibilium": ["https://codeload.github.com/neovim/unibilium/"]
   },
   "patch_origins": {}

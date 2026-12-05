@@ -679,6 +679,15 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   const updatedBranches: { pr: number; expected_head_sha: string }[] = []
   const mergedCommits = new Map<string, { tree: string; parents: string[] }>()
   const mergeShas = new Map<number, string>()
+  const publishes: unknown[] = []
+  const publishFor = (repoId: string | undefined) =>
+    runInDurableObject(stub(), (instance) => {
+      const bindings: unknown = Reflect.get(instance, "env")
+      if (typeof bindings !== "object" || bindings === null) {
+        throw new TypeError("Missing Durable Object bindings")
+      }
+      Reflect.set(bindings, "PUBLISH_REPO_ID", repoId)
+    })
   const mergeFailures = new Map<number, "before" | "after">()
   const commitFailures = new Map<string, number>()
   const hiddenMergeEvents = new Set<number>()
@@ -690,6 +699,13 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
       .at(-1)
 
   network.use(
+    http.post(`${actions}/workflows/publish-cache.yml/dispatches`, async ({ request }) => {
+      const body = z
+        .object({ ref: z.string(), inputs: z.object({ publish: z.string() }) })
+        .parse(await request.json())
+      publishes.push({ ref: body.ref, publish: JSON.parse(body.inputs.publish) as unknown })
+      return new HttpResponse(null, { status: 204 })
+    }),
     http.post(`${origin}/app/installations/11/access_tokens`, () =>
       HttpResponse.json(
         { token: "strict-inspection", expires_at: new Date(Date.now() + 3_600_000).toISOString() },
@@ -943,6 +959,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   // GitHub has not computed the test merge commit yet: retry instead of dropping the merge
   expect(mergedPrs).toEqual([])
   expect((await entries()).find((row) => row.pr === 10)?.approvalPoll).toBeGreaterThan(0)
+  await publishFor("100")
   strictPulls.get(10)!.mergeCommit = pr10Merge
   await runInDurableObject(stub(), (_instance, state) => {
     state.storage.sql.exec(
@@ -964,6 +981,12 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     ),
   ).toBe(false)
   expect(mergedPrs).toEqual([{ pr: 10, sha: pr10Head }])
+  expect(publishes).toEqual([
+    {
+      ref: config.MANAGEMENT_REF,
+      publish: { repo: "example/strict-packages", base_sha: baseSha, sha: mergedShaOf(10), pr: 10 },
+    },
+  ])
   // The closed-PR webhook after the merge keeps the last decision instead of a failed notice
   expect(latestCheck("vug/merge-policy", pr10Head)?.conclusion).toBe("success")
   expect((await event(10, true, 100)).status).toBe(202)
@@ -980,6 +1003,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect(latestCheck("vug/merge-policy", pr10Head)?.conclusion).toBe("success")
 
   // Gate test 2: approval_change PR waits for owner approval on latest head, then merges
+  await publishFor(undefined)
   const pr11Head = sha("2")
   const pr11Tree = sha("3")
   const pr11Merge = sha("4")
@@ -1035,7 +1059,10 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     { pr: 11, sha: pr11Head },
   ])
 
+  expect(publishes).toHaveLength(1)
+
   // Gate test 3: base branch advance rejects stale test merge commit, syncs head, re-inspects, and merges
+  await publishFor("99")
   const pr12HeadOld = sha("5")
   const pr12TreeOld = sha("6")
   const pr12MergeOld = sha("7")
@@ -1121,6 +1148,8 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     { pr: 11, sha: pr11Head },
     { pr: 12, sha: pr12HeadNew },
   ])
+
+  expect(publishes).toHaveLength(1)
 
   // Base advances after the Worker verified the merge tree but before GitHub evaluates the
   // merge: strict protection refuses the stale head, nothing is merged, and the verified check
@@ -1313,6 +1342,7 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   ).toBe(true)
 
   // Gate test 4: post-merge parent/tree mismatch persists merge_halted and stops all subsequent merges
+  await publishFor("100")
   const pr14Head = `2${"1".repeat(39)}`
   const pr14Tree = `2${"2".repeat(39)}`
   const pr14Merge = `2${"3".repeat(39)}`
@@ -1338,6 +1368,8 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
     ),
   ).toBe(true)
   expect(mergedPrs).toHaveLength(9)
+
+  expect(publishes).toHaveLength(1)
 
   // Verify merge_halted persists across Durable Object eviction
   await evictDurableObject(stub())

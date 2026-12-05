@@ -5,6 +5,7 @@ import { approverUserIds, digest, id, oid, repoName, sameCandidate } from "./pro
 import type { Candidate, Env, Target } from "./protocol.ts"
 
 export const workflow = "merge-policy.yml"
+export const publishWorkflow = "publish-cache.yml"
 const api = "https://api.github.com"
 const check = "vug/merge-policy"
 export const verifiedMergeTreeCheck = "vug/verified-merge-tree"
@@ -448,6 +449,20 @@ export class GitHub {
       method,
       input,
     )
+  }
+
+  async dispatchPublish(target: Target, candidate: Candidate, sha: string) {
+    await this.managedRun(`workflows/${publishWorkflow}/dispatches`, "POST", {
+      ref: this.env.MANAGEMENT_REF,
+      inputs: {
+        publish: JSON.stringify({
+          repo: target.repo,
+          base_sha: candidate.base_sha,
+          sha,
+          pr: candidate.pr,
+        }),
+      },
+    })
   }
 
   async readRun(run: number) {

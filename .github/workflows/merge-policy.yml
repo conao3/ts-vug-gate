@@ -11,7 +11,7 @@ permissions:
   contents: read
 env:
   CANDIDATE: ${{ inputs.candidate }}
-  VUG: github:conao3/rust-vug/136aad68d179307d0f7d49f42506a38f337b80d5
+  VUG: github:conao3/rust-vug/a012e0971ec3bd329e13f0c28df81ccd0372440e
 jobs:
   inspect:
     runs-on: ubuntu-26.04
@@ -64,7 +64,7 @@ jobs:
         run: python3 scripts/inspect.py build
   repeat:
     needs: inspect
-    if: needs.inspect.outputs.targets != '[]'
+    if: needs.inspect.outputs.repeat != '[]'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     outputs:

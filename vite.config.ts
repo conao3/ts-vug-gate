@@ -34,6 +34,7 @@ export default defineConfig({
       },
     }),
   ],
+  test: { include: ["test/**/*.test.ts"] },
   fmt: {
     semi: false,
     singleQuote: false,

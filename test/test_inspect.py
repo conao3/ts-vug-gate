@@ -25,20 +25,25 @@ def load_inspect(temp_dir: Path):
     return module
 
 
-class InspectStarlarkTest(unittest.TestCase):
-    def sample_record(self):
-        return {
-            "schema_version": 1,
-            "version": "2.12.2",
-            "build": {
-                "kind": "nix-output",
-                "nix_system": "x86_64-linux",
-                "nixpkgs_rev": "2786a2a72088ecf32aea5b3ec52099e6a7cff78f",
-                "nix_attribute": ["hello"],
-                "outputs": ["out"],
-            },
-        }
+def sample_record(version="2.12.2"):
+    return {
+        "schema_version": 1,
+        "version": version,
+        "nixpkgs_rev": PINNED,
+        "source": {"url": "https://example.test/releases/archive.tar.gz", "sha256": "5" * 64},
+    }
 
+
+def sample_metadata(name="hello", **changes):
+    return {
+        "schema_version": 1, "name": name, "license": "GPL-3.0-or-later",
+        "visibility": "public", "reason": "fast-lane", "recipe": "nix-package",
+        "nix_system": "x86_64-linux", "nix_attribute": [name], "outputs": ["out"],
+        "upstream": {"sources": ["https://example.test/releases/"]},
+    } | changes
+
+
+class InspectStarlarkTest(unittest.TestCase):
     def run_inspect_case(self, change_class: str, records=None):
         with tempfile.TemporaryDirectory() as tmp:
             temp_dir = Path(tmp)
@@ -52,7 +57,8 @@ class InspectStarlarkTest(unittest.TestCase):
                 "policy_digest": "d" * 64,
             }
             evaluated = (
-                {"packages/he/hello/versions/2.12.2.star": self.sample_record()}
+                {"packages/he/hello/package.star": sample_metadata(),
+                 "packages/he/hello/versions/2.12.2.star": sample_record()}
                 if records is None
                 else records
             )
@@ -60,7 +66,7 @@ class InspectStarlarkTest(unittest.TestCase):
                 {
                     "path": "packages/he/hello/versions/2.12.2.star",
                     "before": None,
-                    "after": {"mode": "100644", "evaluated": self.sample_record()},
+                    "after": {"mode": "100644", "evaluated": sample_record()},
                 }
             ]
 
@@ -124,7 +130,6 @@ class InspectStarlarkTest(unittest.TestCase):
         overlay = {
             "schema_version": 1,
             "version": "1.0.0",
-            "build": {"kind": "overlay", "nix_system": "x86_64-linux"},
         }
         outputs, manifest = self.run_inspect_case(
             "approval_change",
@@ -149,11 +154,11 @@ class InspectStarlarkTest(unittest.TestCase):
                 (temp_dir / path).write_text(text)
             identity = {"base_sha": PINNED, "head_sha": "b" * 40, "tree_oid": "c" * 40,
                         "policy_digest": "d" * 64}
-            grep = self.sample_record() | {"version": "3.11"}
-            grep["build"] = grep["build"] | {"nix_attribute": ["gnugrep"]}
             records = {
-                "packages/he/hello/versions/2.12.2.star": self.sample_record(),
-                "packages/gr/grep/versions/3.11.star": grep,
+                "packages/he/hello/package.star": sample_metadata(),
+                "packages/he/hello/versions/2.12.2.star": sample_record(),
+                "packages/gr/grep/package.star": sample_metadata("grep", nix_attribute=["gnugrep"]),
+                "packages/gr/grep/versions/3.11.star": sample_record("3.11"),
             }
             changes = [{"path": "lib/release.star", "before": {"mode": "100644"},
                         "after": {"mode": "100644"}}]
@@ -189,7 +194,97 @@ class InspectStarlarkTest(unittest.TestCase):
             plan = json.loads(module.PLAN.read_text())
             self.assertEqual(plan["impacted"], ["grep", "hello"])
 
-    def test_build_resolves_signed_cache_outputs(self):
+    def test_recipe_changes_are_required_targets_and_staged_by_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = load_inspect(Path(tmp))
+            root = module.TEMP / "candidate"
+            recipe = root / "recipes/example.nix"
+            recipe.parent.mkdir(parents=True)
+            recipe.write_text("{ pkgs, prev, patches, src, version }: prev")
+            digest = module.hashlib.sha256(recipe.read_bytes()).hexdigest()
+            metadata = "packages/he/hello/package.star"
+            version = "packages/he/hello/versions/2.12.2.star"
+            records = {metadata: sample_metadata(recipe="recipes/example.nix"), version: sample_record()}
+            base = records | {"packages/ol/old/package.star": sample_metadata("old", recipe="recipes/example.nix")}
+            changes = [{"path": "recipes/example.nix"}]
+            self.assertEqual(module.recipe_users(changes, records, base), {"hello", "old"})
+
+            identity = {"policy_digest": module.hashlib.sha256(module.POLICY.read_bytes()).hexdigest()}
+            with (
+                mock.patch.object(module, "prepare", return_value=(identity, changes, 0, records, records)),
+                mock.patch.object(module, "decide", return_value={"AffectedPackages": [], "Scope": "requires_approval"}),
+                mock.patch.object(module, "vug", return_value={"Results": []}),
+                mock.patch.object(module, "emit") as emit,
+            ):
+                module.inspect({})
+            emit.assert_called_once_with(changed=["hello"], targets=["hello"], repeat=["hello"])
+            inspection = json.loads((module.TEMP / "inspection.json").read_text())
+            self.assertEqual({(row["check"], row["target"]) for row in inspection["required_checks"]},
+                             {(1, "."), (1, "hello"), (6, "hello"), (7, "hello"), (8, "hello")})
+            row = json.loads((module.VERIFIED / "manifest.json").read_text())["records"]["hello"][version]
+            staged = module.RECIPES / digest / "example.nix"
+            self.assertEqual(row["recipe_file"], "example.nix")
+            self.assertEqual(row["recipe_sha256"], digest)
+            self.assertEqual(staged.read_bytes(), recipe.read_bytes())
+            self.assertEqual(module.realise_request(row, [row])["overlay_packages"][0]["recipe_path"],
+                             str(staged))
+            staged.write_text("modified")
+            with mock.patch.object(module, "nix") as nix:
+                with self.assertRaisesRegex(ValueError, "Verified recipe digest mismatch"):
+                    module.build({}, ["hello"])
+                nix.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "unsupported overlay recipe"):
+                module.plan_record(version, records[version],
+                                   sample_metadata(recipe="recipes/cross..nix"), root)
+
+    def test_materialize_includes_safe_regular_recipes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = load_inspect(Path(tmp))
+            root = module.TEMP / "candidate"
+            with mock.patch.object(module, "object_bytes", return_value=b"recipe"):
+                module.materialize({"recipes/example.nix": ("100644", "blob")}, root)
+                self.assertEqual((root / "recipes/example.nix").read_bytes(), b"recipe")
+                for path, mode in (("recipes/link.nix", "120000"), ("recipes/../escape.nix", "100644")):
+                    with self.assertRaises(ValueError):
+                        module.materialize({path: (mode, "blob")}, root)
+
+    def test_complete_deletion_keeps_required_checks_and_reverse_builds(self):
+        for dependant in (False, True):
+            with self.subTest(dependant=dependant), tempfile.TemporaryDirectory() as tmp:
+                module = load_inspect(Path(tmp))
+                removed = {
+                    "packages/he/hello/package.star": sample_metadata(),
+                    "packages/he/hello/versions/2.12.2.star": sample_record(),
+                }
+                records, base = {}, dict(removed)
+                if dependant:
+                    path = "packages/ap/app/versions/1.star"
+                    records = {"packages/ap/app/package.star": sample_metadata("app"),
+                               path: sample_record("1")}
+                    base |= records | {path: records[path] | {"dependencies": {"build": ["hello"]}}}
+                changes = [{"path": path, "before": {"mode": "100644", "evaluated": value},
+                            "after": None} for path, value in removed.items()]
+                provenance = {"Results": [module.record(check, "hello", {}, "passed") for check in (3, 4, 5)]}
+                with (
+                    mock.patch.object(module, "prepare", return_value=({}, changes, 0, records, base)),
+                    mock.patch.object(module, "decide", return_value={"AffectedPackages": ["hello"], "Scope": "requires_approval"}),
+                    mock.patch.object(module, "vug", return_value=provenance),
+                    mock.patch.object(module, "emit") as emit,
+                ):
+                    module.inspect({})
+                emit.assert_called_once_with(changed=["hello"], targets=["app"] if dependant else [], repeat=[])
+                inspection = json.loads((module.TEMP / "inspection.json").read_text())
+                self.assertEqual({row["check"] for row in inspection["required_checks"]},
+                                 {1, 3, 4, 5, 6, 7, 8})
+                plan = json.loads(module.PLAN.read_text())
+                self.assertEqual(plan["empty"], ["hello"])
+                self.assertEqual(plan["reverse"], {"hello": ["app"] if dependant else []})
+                for status in ("passed", "failed", "incomplete"):
+                    primary = {"app": {"status": status}} if dependant and status != "incomplete" else {}
+                    checks = module.isolated("hello", primary, {}, plan["reverse"], {}, plan["empty"])
+                    self.assertEqual(checks, {6: "passed", 7: status if dependant else "passed", 8: "passed"})
+
+    def test_build_resolves_overlay_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             temp_dir = Path(tmp)
             output_file = temp_dir / "github-output.txt"
@@ -210,7 +305,10 @@ class InspectStarlarkTest(unittest.TestCase):
                         "targets": ["hello"],
                         "records": {
                             "hello": {
-                                "packages/he/hello/versions/2.12.2.star": self.sample_record()["build"]
+                                "packages/he/hello/versions/2.12.2.star": module.plan_record(
+                                    "packages/he/hello/versions/2.12.2.star", sample_record(),
+                                    sample_metadata(), temp_dir,
+                                )
                             }
                         },
                     }
@@ -223,10 +321,9 @@ class InspectStarlarkTest(unittest.TestCase):
 
             def fake_nix(*args, builds=False):
                 calls.append(args)
-                if args[0] == "eval" and args[-1].endswith(".drvPath"):
-                    return json.dumps(fake_drv)
                 if args[0] == "eval":
-                    return json.dumps(fake_path)
+                    return json.dumps({"drvPath": fake_drv, "outputs": {"out": fake_path},
+                                       "overlayDrvPaths": [fake_drv], "redistributable": True})
                 if args[0] == "path-info":
                     return json.dumps({fake_path: {"narHash": nar}})
                 return ""
@@ -254,14 +351,14 @@ class InspectStarlarkTest(unittest.TestCase):
                     "records": {"packages/he/hello/versions/2.12.2.star": {"out": fake_path}},
                     "nar": {fake_path: nar},
                     "executed": 1,
-                    "drvs": {},
+                    "drvs": {"packages/he/hello/versions/2.12.2.star": fake_drv},
                     "wired": {},
                     "rebuilt": False,
                 },
             )
             self.assertEqual(smoke.call_args.args[1:], ([fake_path], ["/x/bin/hello"]))
             self.assertEqual(calls[0][0], "eval")
-            self.assertEqual(calls[1], ("build", "--no-link", "--max-jobs", "0", fake_path))
+            self.assertEqual(calls[1], ("build", "--no-link", "--max-jobs", "auto", f"{fake_drv}^out"))
 
             with (
                 mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file)}),
@@ -650,7 +747,6 @@ class IsolatedChecksTest(unittest.TestCase):
 
     def overlay_build(self, url="https://ftp.gnu.org/gnu/hello/hello-2.12.2.tar.gz"):
         return {
-            "kind": "overlay",
             "recipe": "nix-package",
             "nixpkgs_rev": PINNED,
             "nix_system": "x86_64-linux",
@@ -663,13 +759,15 @@ class IsolatedChecksTest(unittest.TestCase):
 
     def test_realise_request_is_json_data(self):
         build = self.overlay_build()
-        dependant = {**build, "kind": "nix-output", "nix_attribute": ["curl"], "outputs": ["bin"]}
+        dependant = build | {"nix_attribute": ["curl"], "outputs": ["bin"]}
         request = self.module.realise_request(dependant, [build | {"package": "hello"}])
         self.assertEqual(request["package"], {"attr": ["curl"], "outputs": ["bin"]})
         self.assertEqual(request["overlay_packages"], [{
             "attr": ["hello"],
             "version": "2.12.2",
             "recipe": "nix-package",
+            "recipe_path": None,
+            "recipe_sha256": None,
             "source": build["source"],
             "patches": [{"path": str(self.module.PATCHES / ("6" * 64) / "fix.patch"),
                          "sha256": "6" * 64}],
@@ -712,7 +810,8 @@ class IsolatedChecksTest(unittest.TestCase):
         self.assertNotIn("--expr", evaluate[0])
         self.assertEqual(evaluate[0][:5], ("eval", "--impure", "--json", "--file", self.module.REALISE))
         self.assertEqual(evaluate[0][-1], "realised")
-        self.assertEqual(json.loads(evaluate[0][-2]), request)
+        self.assertEqual(json.loads(evaluate[0][-2]),
+                         self.module.realise_request(dependant, [build, dependant]))
         self.assertEqual(realise, (("build", "--no-link", "--max-jobs", "auto",
                                     "/nix/store/" + "a" * 32 + "-curl.drv^bin"), True))
         self.assertIn("--rebuild", rebuild[0])
@@ -726,6 +825,7 @@ let
   lib = {
     getAttrFromPath = path: set: builtins.foldl' (s: k: s.${k}) set path;
     last = list: builtins.elemAt list (builtins.length list - 1);
+    toList = value: if builtins.isList value then value else [ value ];
   };
   base = {
     inherit lib;
@@ -759,34 +859,23 @@ in base
         root = self.root / "candidate"
         self.write(root / "packages/he/hello/patches/fix.patch", b"patch\n")
         digest = __import__("hashlib").sha256(b"patch\n").hexdigest()
-        value = {
-            "version": "2.12.2",
-            "build": {"kind": "overlay", "recipe": "unpack-elf", "nix_system": "x86_64-linux",
-                      "nixpkgs_rev": PINNED, "nix_attribute": ["hello"], "outputs": ["out"]},
-            "source": {"url": "https://ftp.gnu.org/gnu/hello/hello-2.12.2.tar.gz", "sha256": "5" * 64},
-            "patches": [{"file": "fix.patch", "sha256": digest}],
-        }
-        row = self.module.overlay("packages/he/hello/versions/2.12.2.star", value, root)
+        value = sample_record() | {"patches": [{"file": "fix.patch", "sha256": digest}]}
+        metadata = sample_metadata(recipe="unpack-elf")
+        path = "packages/he/hello/versions/2.12.2.star"
+        row = self.module.plan_record(path, value, metadata, root)
         self.assertEqual(row["version"], "2.12.2")
         self.assertEqual((self.module.PATCHES / digest / "fix.patch").read_bytes(), b"patch\n")
         with self.assertRaises(ValueError):
-            self.module.overlay("packages/he/hello/versions/2.12.2.star",
-                                {k: v for k, v in value.items() if k != "version"}, root)
+            self.module.plan_record(path, value | {"version": ""}, metadata, root)
 
     def test_candidate_overlays_wire_reverse_dependants(self):
         root = self.root / "candidate"
         records = {
-            "packages/zl/zlib/versions/1.star": {
-                "version": "1", "source": {"url": "https://zlib.net/zlib-1.tar.gz", "sha256": "5" * 64},
-                "patches": [],
-                "build": {"kind": "overlay", "recipe": "nix-package", "nix_system": "x86_64-linux",
-                          "nixpkgs_rev": PINNED, "nix_attribute": ["zlib"], "outputs": ["out"]},
-            },
-            "packages/zl/zlib/versions/0.star": {"build": {"kind": "overlay"}},
+            "packages/zl/zlib/package.star": sample_metadata("zlib"),
+            "packages/zl/zlib/versions/1.star": sample_record("1"),
+            "packages/zl/zlib/versions/0.star": sample_record("0"),
         }
-        base = {"packages/zl/zlib/versions/0.star": {"build": {"kind": "overlay"}},
-                "packages/zl/zlib/versions/1.star": {**records["packages/zl/zlib/versions/1.star"],
-                                                     "version": "0"}}
+        base = records | {"packages/zl/zlib/versions/1.star": sample_record("0")}
         wired = self.module.candidate_overlays(records, base, {"zlib": ["curl", "git"]}, root)
         self.assertEqual(sorted(wired), ["curl", "git"])
         self.assertEqual([row["package"] for row in wired["curl"]], ["zlib"])
@@ -883,17 +972,15 @@ TEXT = 'load("//lib/string.star", "s")'
         build = self.overlay_build() | {"nixpkgs_rev": forged, "patches": []}
         with mock.patch.object(self.module, "nix", side_effect=AssertionError("nix ran")) as nix:
             with self.assertRaisesRegex(ValueError, "not pinned"):
-                self.module.nix_output("packages/he/hello/versions/1.star", build)
+                self.module.plan_record("packages/he/hello/versions/1.star", build, sample_metadata(), self.root)
             with self.assertRaisesRegex(ValueError, "not pinned"):
                 self.module.resolve(build)
-            with self.assertRaisesRegex(ValueError, "not pinned"):
-                self.module.resolve(build | {"kind": "nix-output"})
             with self.assertRaisesRegex(ValueError, "not pinned"):
                 self.module.smoke(build, ["/nix/store/" + "a" * 32 + "-hello"],
                                   ["/nix/store/" + "a" * 32 + "-hello/bin/hello"])
             nix.assert_not_called()
-        self.assertEqual(self.module.nix_output("packages/he/hello/versions/1.star",
-                                                build | {"nixpkgs_rev": PINNED})["nixpkgs_rev"], PINNED)
+        self.assertEqual(self.module.plan_record("packages/he/hello/versions/1.star",
+                                                  sample_record(), sample_metadata(), self.root)["nixpkgs_rev"], PINNED)
 
     def test_dependency_graph_keeps_base_edges(self):
         record = lambda *deps: {"dependencies": {"build": list(deps)}}
@@ -914,6 +1001,7 @@ let
   lib = {
     getAttrFromPath = path: set: builtins.foldl' (s: k: s.${k}) set path;
     last = list: builtins.elemAt list (builtins.length list - 1);
+    toList = value: if builtins.isList value then value else [ value ];
   };
   mk = name: attrs: derivation ({
     inherit name;
@@ -945,7 +1033,7 @@ let
 in make [ ]
 """)
         def evaluate(package, overlays):
-            dependant = self.overlay_build() | {"kind": "nix-output", "nix_attribute": package}
+            dependant = self.overlay_build() | {"nix_attribute": package}
             request = self.module.realise_request(dependant, overlays)
             result = subprocess.run(
                 ["nix", "--extra-experimental-features", "nix-command", "eval", "--impure", "--json",
@@ -969,6 +1057,20 @@ in make [ ]
         self.assertIn(bar["overlayDrvPaths"][1], closure)
         plain, _ = evaluate(["python3Packages", "foo"], [])
         self.assertNotIn(plain["drvPath"], closure)
+
+        custom = self.write(self.root / "recipe.nix", b"""
+{ pkgs, prev, patches, src, version }:
+assert prev == null;
+assert version == "9";
+pkgs.zlib // { meta.license.redistributable = false; }
+""")
+        digest = self.module.hashlib.sha256(custom.read_bytes()).hexdigest()
+        self.write(self.module.RECIPES / digest / "custom.nix", custom.read_bytes())
+        overlay = zlib | {"nix_attribute": ["missing", "middle", "app"],
+                          "recipe": "recipes/custom.nix", "recipe_file": "custom.nix",
+                          "recipe_sha256": digest}
+        custom_value, _ = evaluate(overlay["nix_attribute"], [overlay])
+        self.assertFalse(custom_value["redistributable"])
 
         leaf = zlib | {"nix_attribute": ["scope", "leaf"]}
         sibling, closure = evaluate(["scope", "sibling"], [leaf])

@@ -29,12 +29,17 @@ let
     let
       k = builtins.head path;
       rest = builtins.tail path;
-      next = base: if rest == [ ] then make final base else applyAt final base rest make;
+      next =
+        attrs:
+        if rest == [ ] then
+          make final (attrs.${k} or null)
+        else
+          applyAt final (attrs.${k} or { }) rest make;
     in
     if set ? overrideScope then
-      set.overrideScope (_sfinal: sprev: { ${k} = next sprev.${k}; })
+      set.overrideScope (_sfinal: sprev: { ${k} = next sprev; })
     else
-      set // { ${k} = next set.${k}; };
+      set // { ${k} = next set; };
   recipe =
     pkgs: prev: o:
     let
@@ -47,7 +52,24 @@ let
         }
       ) o.patches;
     in
-    if o.recipe == "nix-package" then
+    if o.recipe_path != null then
+      (import (
+        builtins.path {
+          path = o.recipe_path;
+          sha256 = o.recipe_sha256;
+          recursive = false;
+        }
+      ))
+        {
+          inherit
+            pkgs
+            prev
+            patches
+            src
+            ;
+          inherit (o) version;
+        }
+    else if o.recipe == "nix-package" then
       prev.overrideAttrs (old: {
         inherit (o) version;
         inherit src;
@@ -73,7 +95,11 @@ let
         make = pkgs: basePackage: recipe pkgs basePackage o;
       in
       {
-        ${head} = if rest == [ ] then make final prev.${head} else applyAt final prev.${head} rest make;
+        ${head} =
+          if rest == [ ] then
+            make final (prev.${head} or null)
+          else
+            applyAt final (prev.${head} or { }) rest make;
       }
     ) r.overlay_packages
   );
@@ -82,6 +108,9 @@ in
 {
   realised = {
     inherit (drv) drvPath;
+    redistributable = builtins.all (l: l.redistributable or l.free or true) (
+      lib.toList (drv.meta.license or [ ])
+    );
     overlayDrvPaths = map (o: (lib.getAttrFromPath o.attr pkgs).drvPath) r.overlay_packages;
     outputs = builtins.listToAttrs (
       map (output: {

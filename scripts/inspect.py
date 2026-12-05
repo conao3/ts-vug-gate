@@ -11,9 +11,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-import urllib.parse
 
-TEMP = Path(os.environ["RUNNER_TEMP"])
+TEMP = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
 OBJECTS = TEMP / "objects.git"
 POLICY = Path("policy/provenance.json")
 NIXPKGS = Path("policy/nixpkgs.json")
@@ -24,6 +23,7 @@ VUG = TEMP / "vug/bin/vug"
 VERIFIED = TEMP / "verified-inputs"
 SOURCES = VERIFIED / "sources"
 PATCHES = VERIFIED / "patches"
+RECIPES = VERIFIED / "recipes"
 PLAN = TEMP / "plan.json"
 IDENTITY = ("base_sha", "head_sha", "tree_oid", "policy_digest")
 HEX = re.compile("[0-9a-f]{40}")
@@ -31,10 +31,8 @@ SHA256 = re.compile("[0-9a-f]{64}")
 PACKAGE = re.compile("[a-z0-9][a-z0-9+._-]{0,63}")
 VERSION_RECORD = re.compile(r"packages/[^/]+/([^/]+)/versions/[^/]+\.star")
 RECORD_FILE = re.compile(r"packages/[^/]+/[^/]+/(?:package|versions/[^/]+)\.star")
-ATTRIBUTE = re.compile(r"[A-Za-z0-9_+'-]+")
-OUTPUT = re.compile(r"[a-z0-9][a-z0-9+._-]{0,63}")
-SYSTEM = re.compile(r"[a-z0-9_]+-[a-z0-9_]+")
-PATCH_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]*\.patch")
+OUTPUT = re.compile(r"[A-Za-z0-9_+-]+")
+RECIPE = re.compile(r"recipes/([a-z0-9][a-z0-9+._-]*\.nix)")
 NIX32 = "0123456789abcdfghijklmnpqrsvwxyz"
 STORE_PATH = re.compile(rf"/nix/store/[{NIX32}]{{32}}-[A-Za-z0-9+._?=-]+")
 CACHE = "https://cache.nixos.org"
@@ -50,16 +48,16 @@ def command(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def git(*args, **kwargs):
-    return command("git", "--git-dir", OBJECTS, *args, **kwargs).stdout
+def git(*args, objects=OBJECTS, **kwargs):
+    return command("git", "--git-dir", objects, *args, **kwargs).stdout
 
 
-def object_bytes(oid):
-    return git("cat-file", "blob", oid, capture_output=True)
+def object_bytes(oid, objects):
+    return git("cat-file", "blob", oid, objects=objects, capture_output=True)
 
 
-def tree(sha):
-    data = git("ls-tree", "-r", "-z", sha, capture_output=True)
+def tree(sha, objects=OBJECTS):
+    data = git("ls-tree", "-r", "-z", sha, objects=objects, capture_output=True)
     entries = {}
     for row in data.split(b"\0")[:-1]:
         header, path = row.split(b"\t", 1)
@@ -68,18 +66,18 @@ def tree(sha):
     return entries
 
 
-def materialize(entries, destination):
+def materialize(entries, destination, objects=OBJECTS):
     destination.mkdir(parents=True, exist_ok=True)
     for path, (mode, oid) in entries.items():
-        if not path.startswith(("packages/", "lib/")):
+        if not path.startswith(("packages/", "lib/", "recipes/")):
             continue
-        if mode not in ("100644", "100755") or any(
+        if mode not in ("100644", "100755") or not relative(path) or any(
             part.lower() in ("", ".", "..", ".git") for part in path.split("/")
         ):
             raise ValueError("Unsupported Git path or mode")
         target = destination / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(object_bytes(oid))
+        target.write_bytes(object_bytes(oid, objects))
 
 
 def check_tree(root):
@@ -308,106 +306,114 @@ def nixpkgs_hash(rev):
     return value
 
 
-def nix_output(path, build):
-    if not isinstance(build, dict) or build.get("kind") not in ("nix-output", "overlay"):
-        raise ValueError(f"{path}: unsupported build kind")
-    attribute = build["nix_attribute"]
-    outputs = build["outputs"]
+def package_record_path(version_path):
+    return str(Path(version_path).parent.parent / "package.star")
+
+
+def recipe_users(changes, records, base_records):
+    recipes = {change["path"] for change in changes if RECIPE.fullmatch(change["path"])}
+    return {
+        package_of(path)
+        for tree_records in (records, base_records)
+        for path, value in tree_records.items()
+        if path.endswith("/package.star") and value.get("recipe") in recipes
+    }
+
+
+def plan_record(path, value, metadata, root, staging=VERIFIED):
+    recipe = metadata["recipe"]
+    attribute, outputs = metadata["nix_attribute"], metadata["outputs"]
     if (
-        not HEX.fullmatch(build["nixpkgs_rev"])
-        or not SYSTEM.fullmatch(build["nix_system"])
-        or not attribute
-        or not outputs
-        or not all(isinstance(name, str) and ATTRIBUTE.fullmatch(name) for name in attribute)
-        or not all(isinstance(name, str) and OUTPUT.fullmatch(name) for name in outputs)
+        metadata["nix_system"] != "x86_64-linux"
+        or not attribute or not all(isinstance(name, str) and name for name in attribute)
+        or not outputs or not all(isinstance(name, str) and OUTPUT.fullmatch(name) for name in outputs)
     ):
-        raise ValueError(f"{path}: invalid {build.get('kind')} record")
-    nixpkgs_hash(build["nixpkgs_rev"])
-    return dict(
-        kind="nix-output",
-        nixpkgs_rev=build["nixpkgs_rev"],
-        nix_system=build["nix_system"],
-        nix_attribute=list(attribute),
-        outputs=list(outputs),
-    )
-
-
-def overlay(path, value, root):
-    build = value["build"]
-    plan = nix_output(path, build) | dict(kind="overlay", recipe=build["recipe"])
-    source = value.get("source") or {}
-    url = source.get("url", "")
-    if plan["recipe"] not in ("nix-package", "unpack-elf"):
-        raise ValueError(f"{path}: unsupported overlay recipe")
-    if not url.startswith("https://") or source.get("rev") or not SHA256.fullmatch(
-        source.get("sha256", "")
-    ):
+        raise ValueError(f"{path}: invalid Nix system, attribute or outputs")
+    nixpkgs_hash(value["nixpkgs_rev"])
+    source = value["source"]
+    url = source["url"]
+    if not url.startswith("https://") or source.get("rev") or not SHA256.fullmatch(source["sha256"]):
         raise ValueError(f"{path}: the isolated check fetches only fixed https sources")
-    if plan["recipe"] == "unpack-elf" and plan["outputs"] != ["out"]:
+    if recipe == "unpack-elf" and outputs != ["out"]:
         raise ValueError(f"{path}: unpack-elf produces only the out output")
+
+    recipe_file, recipe_sha256 = None, None
+    if recipe not in ("nix-package", "unpack-elf"):
+        match = RECIPE.fullmatch(recipe)
+        if not match or ".." in match[1]:
+            raise ValueError(f"{path}: unsupported overlay recipe")
+        recipe_file = match[1]
+        data = (root / recipe).read_bytes()
+        recipe_sha256 = hashlib.sha256(data).hexdigest()
+        stage_file(staging / "recipes", recipe_file, recipe_sha256, data)
+
     patches = []
     directory = Path(path).parent.parent / "patches"
     for patch in value.get("patches") or []:
-        if not PATCH_FILE.fullmatch(patch["file"]) or not SHA256.fullmatch(patch["sha256"]):
+        file, digest = patch["file"], patch["sha256"]
+        if not relative(file) or "/" in file or not SHA256.fullmatch(digest):
             raise ValueError(f"{path}: invalid patch")
-        data = (root / directory / patch["file"]).read_bytes()
-        if hashlib.sha256(data).hexdigest() != patch["sha256"]:
-            raise ValueError(f"{path}: patch digest mismatch: {patch['file']}")
-        (PATCHES / patch["sha256"]).mkdir(parents=True, exist_ok=True)
-        (PATCHES / patch["sha256"] / patch["file"]).write_bytes(data)
-        patches.append(dict(file=patch["file"], sha256=patch["sha256"]))
-    version = value.get("version")
+        data = (root / directory / file).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"{path}: patch digest mismatch: {file}")
+        stage_file(staging / "patches", file, digest, data)
+        patches.append(dict(file=file, sha256=digest))
+    version = value["version"]
     if not isinstance(version, str) or not version:
         raise ValueError(f"{path}: overlay records need a version")
-    return plan | dict(version=version, source=dict(url=url, sha256=source["sha256"]),
-                       patches=patches)
+    return dict(
+        nixpkgs_rev=value["nixpkgs_rev"],
+        nix_system=metadata["nix_system"],
+        nix_attribute=attribute,
+        outputs=outputs,
+        recipe=recipe,
+        recipe_file=recipe_file,
+        recipe_sha256=recipe_sha256,
+        visibility=metadata["visibility"],
+        reason=metadata["reason"],
+        version=version,
+        source=dict(url=url, sha256=source["sha256"]),
+        patches=patches,
+    )
 
 
-def plan_record(path, value, root):
-    if not isinstance(value, dict) or not isinstance(value.get("build"), dict):
-        raise ValueError(f"{path}: missing build")
-    if value["build"].get("kind") == "overlay":
-        return overlay(path, value, root)
-    return nix_output(path, value["build"])
+def stage_file(directory, file, digest, data):
+    target = directory / digest / file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
 
 
-def candidate_overlays(records, base_records, reverse, root):
-    """Overlay records whose evaluated value changed, which each dependant is built against.
-
-    The comparison uses evaluated records, so a version whose output changed through a shared
-    lib/ helper is wired in as well as a directly edited one.
-    """
+def candidate_overlays(records, base_records, reverse, root, recipe_changes=()):
+    """Wire changed version data, package metadata and custom recipes into reverse builds."""
     wired = {}
     for name, dependants in reverse.items():
-        rows = [
-            overlay(path, value, root) | dict(package=name, record=path)
-            for path, value in sorted(records.items())
-            if (match := VERSION_RECORD.fullmatch(path)) and match[1] == name
-            and value != base_records.get(path)
-            and isinstance(value, dict) and isinstance(value.get("build"), dict)
-            and value["build"].get("kind") == "overlay"
-        ]
+        if not dependants:
+            continue
+        rows = []
+        for path, value in sorted(records.items()):
+            match = VERSION_RECORD.fullmatch(path)
+            if not match or match[1] != name:
+                continue
+            package_path = package_record_path(path)
+            metadata = records[package_path]
+            if (value != base_records.get(path) or metadata != base_records.get(package_path)
+                    or name in recipe_changes):
+                rows.append(plan_record(path, value, metadata, root) | dict(package=name, record=path))
         for dependant in dependants:
             wired.setdefault(dependant, []).extend(rows)
-    for dependant, rows in wired.items():
-        attributes = [tuple(row["nix_attribute"]) for row in rows]
-        if len(attributes) != len(set(attributes)):
-            raise ValueError(f"{dependant}: several changed overlay records share one attribute")
     return wired
 
 
-def nix_plan(identity, targets, records, root=None, base_records=None, reverse=None):
+def nix_plan(identity, targets, records, root=None, base_records=None, reverse=None, recipe_changes=()):
     root = root or TEMP / "candidate"
-    wired = candidate_overlays(records, base_records or {}, reverse or {}, root)
+    wired = candidate_overlays(records, base_records or {}, reverse or {}, root, recipe_changes)
     plan = {}
     for name in targets:
         rows = {
-            path: plan_record(path, value, root)
+            path: plan_record(path, value, records[package_record_path(path)], root)
             for path, value in sorted(records.items())
             if (match := VERSION_RECORD.fullmatch(path)) and match[1] == name
         }
-        if not rows:
-            raise ValueError(f"{name}: no version records")
         plan[name] = rows
     VERIFIED.mkdir(parents=True, exist_ok=True)
     (VERIFIED / "manifest.json").write_text(
@@ -476,8 +482,9 @@ def inspect(request):
     data = dict(schema_version=1, identity=identity, core_packages=CORE,
                 changes=changes, required_checks=[], results=[])
     outside = any(not change["path"].startswith("packages/") for change in changes)
+    recipe_changes = recipe_users(changes, records, base_records)
     if code != 0:
-        changed = affected_from_changes(changes)
+        changed = sorted(set(affected_from_changes(changes)) | recipe_changes)
         format_targets = changed + (["."] if outside or not changed else [])
         data["required_checks"] = [dict(check=1, target=target) for target in format_targets]
         data["results"] = [record(1, target, identity, "failed") for target in format_targets]
@@ -495,7 +502,7 @@ def inspect(request):
                      path=TEMP / "provenance-input.json")
     provenance_targets = {row["target"] for row in provenance["Results"]}
     importers = lib_importers(changes, (TEMP / "candidate", TEMP / "base"))
-    impacted = sorted(set(scope["AffectedPackages"]) | provenance_targets | importers)
+    impacted = sorted(set(scope["AffectedPackages"]) | provenance_targets | importers | recipe_changes)
     format_targets = impacted + (["."] if outside or not impacted else [])
     data["required_checks"] = [
         dict(check=check, target=target)
@@ -511,7 +518,9 @@ def inspect(request):
     if importers:
         print(f"Shared lib importers: {', '.join(sorted(importers))}")
     reverse = reverse_dependencies(dependency_graph(records, base_records), impacted)
-    plan = sorted(set(impacted).union(*reverse.values()) if reverse else impacted)
+    active = {match[1] for path in records if (match := VERSION_RECORD.fullmatch(path))}
+    empty = set(impacted) - active
+    plan = sorted((set(impacted).union(*reverse.values()) if reverse else set(impacted)) & active)
     targets, wired = [], {}
     if (
         scope["Scope"] in ("passed", "requires_approval")
@@ -520,7 +529,7 @@ def inspect(request):
         if plan and len(plan) <= LIMIT:
             try:
                 wired = nix_plan(identity, plan, records, base_records=base_records,
-                                 reverse=reverse)
+                                 reverse=reverse, recipe_changes=recipe_changes)
                 targets = plan
             except (KeyError, TypeError, ValueError, OSError) as error:
                 print(f"Isolated checks skipped: {error}")
@@ -528,10 +537,10 @@ def inspect(request):
             print(f"Isolated checks skipped: {len(plan)} packages exceed the limit of {LIMIT}")
     (TEMP / "inspection.json").write_text(json.dumps(data))
     PLAN.write_text(json.dumps(dict(
-        impacted=impacted, reverse=reverse, wired=wired,
+        impacted=impacted, reverse=reverse, wired=wired, empty=sorted(empty),
         review=review(base_records, records, set(impacted), changes),
     )))
-    emit(changed=impacted, targets=targets, repeat=impacted if targets else [])
+    emit(changed=impacted, targets=targets, repeat=sorted(set(impacted) & set(targets)))
 
 
 def nix(*args, builds=False):
@@ -550,8 +559,8 @@ def attribute_path(build):
     return ".".join(json.dumps(name) for name in build["nix_attribute"])
 
 
-def realise_request(build, overlays=()):
-    """The JSON request scripts/realise.nix reads; candidate data never becomes Nix code."""
+def realise_request(build, overlays=(), staging=VERIFIED):
+    """Prepare the JSON request for the Nix evaluator."""
     return dict(
         rev=build["nixpkgs_rev"],
         nixpkgs_hash=nixpkgs_hash(build["nixpkgs_rev"]),
@@ -563,9 +572,15 @@ def realise_request(build, overlays=()):
                 attr=row["nix_attribute"],
                 version=row["version"],
                 recipe=row["recipe"],
+                recipe_path=(
+                    str(staging / "recipes" / row["recipe_sha256"] / row["recipe_file"])
+                    if row.get("recipe_file") else None
+                ),
+                recipe_sha256=row.get("recipe_sha256"),
                 source=row["source"],
                 patches=[
-                    dict(path=str(PATCHES / patch["sha256"] / patch["file"]), sha256=patch["sha256"])
+                    dict(path=str(staging / "patches" / patch["sha256"] / patch["file"]),
+                         sha256=patch["sha256"])
                     for patch in row["patches"]
                 ],
             )
@@ -576,38 +591,32 @@ def realise_request(build, overlays=()):
 
 
 def evaluate(request):
+    # A custom recipe is Nix code. Limit its filesystem and evaluator network access.
+    allowed = [REALISE]
+    for row in request["overlay_packages"]:
+        if row["recipe_path"]:
+            allowed.append(row["recipe_path"])
+        allowed.extend(patch["path"] for patch in row["patches"])
+    search = [arg for path in allowed for arg in ("-I", f"vug-input={path}")]
+    url = f"https://github.com/NixOS/nixpkgs/archive/{request['rev']}.tar.gz"
     return json.loads(nix("eval", "--impure", "--json", "--file", REALISE,
+                          "--option", "restrict-eval", "true", "--option", "nix-path", "",
+                          "--option", "allowed-uris", url, *search,
                           "--argstr", "request", json.dumps(request), "realised"))
 
 
-def resolve(build, overlays=(), rebuild=False):
-    """Realise one record; candidate overlays and overlaid dependants build in the sandbox.
-
-    Returns the output paths, the record's derivation, and the derivation of each candidate
-    overlay record (by record path) that is in the derivation closure of this record.
-    """
-    local = build["kind"] == "overlay" or bool(overlays)
-    if local:
-        rows = [*overlays, *([build] if build["kind"] == "overlay" else [])]
-        result = evaluate(realise_request(build, rows))
-        paths, derivation = result["outputs"], result["drvPath"]
-        overlay_drvs = result["overlayDrvPaths"][:len(overlays)]
-    else:
-        pin = urllib.parse.quote(nixpkgs_hash(build["nixpkgs_rev"]), safe="")
-        system = json.dumps(build["nix_system"])
-        installable = (f"github:NixOS/nixpkgs/{build['nixpkgs_rev']}?narHash={pin}"
-                       f"#legacyPackages.{system}.{attribute_path(build)}")
-        paths = {
-            output: json.loads(nix("eval", "--json", f"{installable}.{json.dumps(output)}.outPath"))
-            for output in build["outputs"]
-        }
-        derivation = json.loads(nix("eval", "--json", f"{installable}.drvPath")) if rebuild else None
+def resolve(build, overlays=(), rebuild=False, *, staging=VERIFIED, publish=False):
+    """Build the overlay and identify the dependency overlays in its derivation closure."""
+    result = evaluate(realise_request(build, [*overlays, build], staging))
+    if publish and result["redistributable"] is not True:
+        return None
+    paths, derivation = result["outputs"], result["drvPath"]
+    overlay_drvs = result["overlayDrvPaths"][:len(overlays)]
     for output, path in paths.items():
         if not isinstance(path, str) or not STORE_PATH.fullmatch(path):
             raise ValueError(f"Invalid store path for {attribute_path(build)}.{output}")
-    if derivation is not None and (not isinstance(derivation, str)
-                                   or not STORE_PATH.fullmatch(derivation)
-                                   or not derivation.endswith(".drv")):
+    if (not isinstance(derivation, str) or not STORE_PATH.fullmatch(derivation)
+            or not derivation.endswith(".drv")):
         raise ValueError(f"Invalid derivation for {attribute_path(build)}")
     wired = {}
     if overlays:
@@ -619,11 +628,8 @@ def resolve(build, overlays=(), rebuild=False):
         requisites = set(command("nix-store", "--query", "--requisites", derivation,
                                  capture_output=True, text=True).stdout.split())
         wired = {row["record"]: drv for row, drv in zip(overlays, overlay_drvs) if drv in requisites}
-    if local:
-        nix("build", "--no-link", "--max-jobs", "auto",
-            f"{derivation}^{','.join(build['outputs'])}", builds=True)
-    else:
-        nix("build", "--no-link", "--max-jobs", "0", *paths.values())
+    nix("build", "--no-link", "--max-jobs", "auto",
+        f"{derivation}^{','.join(build['outputs'])}", builds=True)
     if rebuild:
         nix("build", "--no-link", "--rebuild", "--max-jobs", "auto",
             f"{derivation}^{','.join(build['outputs'])}", builds=True)
@@ -911,13 +917,35 @@ def abi(outputs, closure):
     return problems, [path for path, _ in executables]
 
 
+def overlay_variants(overlays):
+    """Keep distinct attributes together and test versions of the same attribute separately."""
+    variants = [{}]
+    for overlay in overlays:
+        attribute = tuple(overlay["nix_attribute"])
+        for variant in variants:
+            if attribute not in variant:
+                variant[attribute] = overlay
+                break
+        else:
+            variants.append({attribute: overlay})
+    return [list(variant.values()) for variant in variants]
+
+
 def check_package(rows, overlays=(), rebuild=False):
+    results = [check_variant(rows, variant, rebuild) for variant in overlay_variants(overlays)]
+    first = results[0]
+    if len(results) > 1:
+        first["wired"] = {record: drv for result in results for record, drv in result["wired"].items()}
+        first["variants"] = [{key: result[key] for key in ("records", "nar")} for result in results[1:]]
+    return first
+
+
+def check_variant(rows, overlays, rebuild):
     records, nar, local, drvs = {}, {}, {}, {}
     wired = None
     for path, build in sorted(rows.items()):
         records[path], derivation, reached = resolve(build, overlays, rebuild)
-        if build["kind"] == "overlay":
-            drvs[path] = derivation
+        drvs[path] = derivation
         wired = reached if wired is None else {
             record: drv for record, drv in wired.items() if reached.get(record) == drv
         }
@@ -939,6 +967,13 @@ def check_package(rows, overlays=(), rebuild=False):
                 drvs=drvs, wired=wired or {}, rebuilt=rebuild)
 
 
+def verify_staged_inputs(staging):
+    for directory, label in (("patches", "patch"), ("recipes", "recipe")):
+        for file in (staging / directory).glob("*/*"):
+            if hashlib.sha256(file.read_bytes()).hexdigest() != file.parent.name:
+                raise ValueError(f"Verified {label} digest mismatch")
+
+
 def build(request, targets):
     manifest = json.loads((VERIFIED / "manifest.json").read_text())
     identity = manifest["identity"]
@@ -948,9 +983,7 @@ def build(request, targets):
         raise ValueError("Verified plan identity mismatch")
     if not set(targets) <= set(manifest["targets"]):
         raise ValueError("Build targets are outside the verified plan")
-    for patch in PATCHES.glob("*/*") if PATCHES.is_dir() else ():
-        if hashlib.sha256(patch.read_bytes()).hexdigest() != patch.parent.name:
-            raise ValueError("Verified patch digest mismatch")
+    verify_staged_inputs(VERIFIED)
     rebuild = os.environ.get("REBUILD") == "1"
     results = {}
     for name in targets:
@@ -984,12 +1017,17 @@ def proven(name, first, dependant, wired):
     )
 
 
-def isolated(name, primary, repeat, reverse, wired=None):
+def isolated(name, primary, repeat, reverse, wired=None, empty=()):
     first, second = primary.get(name), repeat.get(name)
+    dependants = [primary.get(dependant) for dependant in reverse.get(name, [])]
+    if name in empty:
+        check7 = ("failed" if any(status(row) == "failed" for row in dependants)
+                  else "passed" if all(status(row) == "passed" for row in dependants)
+                  else "incomplete")
+        return {6: "passed", 7: check7, 8: "passed"}
     check6 = status(first)
     if check6 == "passed" and "executed" not in first:
         check6 = "incomplete"
-    dependants = [primary.get(dependant) for dependant in reverse.get(name, [])]
     check7 = (
         "failed" if any(row and row["status"] == "failed" for row in dependants)
         else "incomplete" if not first or not all(dependants)
@@ -1002,7 +1040,7 @@ def isolated(name, primary, repeat, reverse, wired=None):
     elif not first or not second or not second.get("rebuilt"):
         check8 = "incomplete"
     else:
-        same = first["records"] == second["records"] and first["nar"] == second["nar"]
+        same = all(first.get(key) == second.get(key) for key in ("records", "nar", "variants"))
         check8 = "passed" if same else "failed"
     return {6: check6, 7: check7, 8: check8}
 
@@ -1013,7 +1051,7 @@ def report():
     primary, repeat = (json.loads(os.environ[key] or "{}") for key in ("PRIMARY", "REPEAT"))
     for name in plan["impacted"]:
         for check, status in isolated(name, primary, repeat, plan["reverse"],
-                                      plan.get("wired", {})).items():
+                                      plan.get("wired", {}), plan.get("empty", [])).items():
             data["results"].append(record(check, name, data["identity"], status))
             row = primary.get(name) or {}
             detail = (f" ({row['reason']})" if check == 6 and row.get("reason")
