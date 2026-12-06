@@ -1,5 +1,8 @@
 # vug gate
 
+> [!NOTE]
+> **Project status**: `vug gate` is no longer under active development. This repository remains public as a reference; see [Three Walls I Hit Building vug, a Custom Environment Manager on Nix, in 16 Days](https://s.conao3.com/blog/2026/126d56) for the measured results behind this decision.
+
 vug gate runs the merge-policy checks for package pull requests and publishes `vug/merge-policy` on the inspected head SHA. A GitHub App delivers events to a Cloudflare Worker. The Worker reads the pull request and Git objects through the GitHub API and dispatches the managed workflow.
 
 ## Development
