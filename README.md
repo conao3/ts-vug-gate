@@ -1,4 +1,4 @@
-# vug gate
+# vug-gate
 
 > [!NOTE]
 > **Project status**: `vug gate` is no longer under active development. This repository remains public as a reference; see [Three Walls I Hit Building vug, a Custom Environment Manager on Nix, in 16 Days](https://s.conao3.com/blog/2026/126d56) for the measured results behind this decision.
