@@ -1,15 +1,24 @@
+import os
+import sys
+
+if (
+    __name__ == "__main__"
+    and sys.path
+    and os.path.abspath(sys.path[0]) == os.path.dirname(os.path.abspath(__file__))
+):
+    sys.path.pop(0)
+
+import argparse
 import ast
 import base64
 import hashlib
 import json
 import mmap
-import os
 from pathlib import Path
 import posixpath
 import re
 import struct
 import subprocess
-import sys
 import tempfile
 
 TEMP = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
@@ -434,11 +443,18 @@ def flatten(value, prefix=""):
         for key in sorted(value):
             rows |= flatten(value[key], f"{prefix}.{key}" if prefix else key)
         return rows
-    if isinstance(value, list) and all(isinstance(item, dict) and "file" in item for item in value):
+    if isinstance(value, list) and value and all(
+        isinstance(item, dict) and "file" in item for item in value
+    ):
         rows = {}
+        seen_files = {}
         for item in value:
+            file_key = str(item["file"])
+            count = seen_files.get(file_key, 0)
+            seen_files[file_key] = count + 1
+            label = file_key if count == 0 else f"{file_key}#{count + 1}"
             rows |= flatten({k: v for k, v in item.items() if k != "file"},
-                            f"{prefix}[{item['file']}]")
+                            f"{prefix}[{label}]")
         return rows or {prefix: "[]"}
     if isinstance(value, list):
         return {prefix: ", ".join(json.dumps(item) if not isinstance(item, str) else item
@@ -449,7 +465,14 @@ def flatten(value, prefix=""):
 def cell(value):
     if value is None:
         return "-"
-    return "`" + str(value).replace("`", "'").replace("|", "\\|").replace("\n", " ") + "`"
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    if not text:
+        return "(empty)"
+    return "`" + text.replace("`", "'").replace("|", "\\|") + "`"
+
+
+def utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
 
 
 def review(base_records, records, packages, changes):
@@ -467,13 +490,23 @@ def review(base_records, records, packages, changes):
         keys = sorted(key for key in left.keys() | right.keys() if left.get(key) != right.get(key))
         state = "added" if before is None else "removed" if after is None else "changed"
         rows = [f"#### `{path}` ({state})", "", "| Field | Base | Candidate |", "| --- | --- | --- |"]
-        rows += [f"| `{key}` | {cell(left.get(key))} | {cell(right.get(key))} |" for key in keys]
+        rows += [f"| {cell(key)} | {cell(left.get(key))} | {cell(right.get(key))} |" for key in keys]
         sections.append("\n".join(rows))
     if not sections:
         return ""
     text = "### Evaluated record changes\n\n" + "\n\n".join(sections)
-    if len(text) > REVIEW_LIMIT:
-        text = text[:REVIEW_LIMIT] + "\n\nThe evaluated difference is truncated."
+    if utf16_len(text) > REVIEW_LIMIT:
+        suffix = "\n\nThe evaluated difference is truncated."
+        budget = REVIEW_LIMIT - utf16_len(suffix)
+        kept = []
+        used = 0
+        for line in text.splitlines():
+            extra = utf16_len(line) + (1 if kept else 0)
+            if used + extra > budget:
+                break
+            kept.append(line)
+            used += extra
+        text = "\n".join(kept).rstrip() + suffix
     return text
 
 
@@ -642,9 +675,13 @@ def smoke(build, paths, executables):
         return 0
     if any("\n" in path for path in executables):
         raise ValueError("Executable paths must not contain newlines")
-    request = dict(rev=build["nixpkgs_rev"], nixpkgs_hash=nixpkgs_hash(build["nixpkgs_rev"]),
+    rev = build["nixpkgs_rev"]
+    request = dict(rev=rev, nixpkgs_hash=nixpkgs_hash(rev),
                    system=build["nix_system"], paths=sorted(paths), executables=executables)
+    url = f"https://github.com/NixOS/nixpkgs/archive/{rev}.tar.gz"
     derivation = json.loads(nix("eval", "--impure", "--json", "--file", SMOKE,
+                                "--option", "restrict-eval", "true", "--option", "nix-path", "",
+                                "--option", "allowed-uris", url, "-I", f"vug-input={SMOKE}",
                                 "--argstr", "request", json.dumps(request), "drvPath"))
     if not isinstance(derivation, str) or not STORE_PATH.fullmatch(derivation):
         raise ValueError("Invalid smoke derivation")
@@ -728,11 +765,19 @@ def parse_elf(path):
         file.seek(0)
         data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
     with data:
-        if data[4] not in (1, 2) or data[5] not in (1, 2):
+        if len(data) < 16 or data[4] not in (1, 2) or data[5] not in (1, 2):
             raise ValueError("unknown ELF class or byte order")
         wide, endian = data[4] == 2, "<" if data[5] == 1 else ">"
+        min_header, min_phentsize = (64, 56) if wide else (52, 32)
+        if len(data) < min_header:
+            raise ValueError("truncated ELF header")
         header = struct.unpack_from(endian + ("HHIQQQIHHH" if wide else "HHIIIIIHHH"), data, 16)
         phoff, phentsize, phnum = header[4], header[8], header[9]
+        if phnum > 0:
+            if phentsize < min_phentsize:
+                raise ValueError("ELF program header entry is too small")
+            if phoff < 0 or phoff + phnum * phentsize > len(data):
+                raise ValueError("ELF program header table extends beyond the file")
         segments = []
         for index in range(phnum):
             offset = phoff + index * phentsize
@@ -744,6 +789,8 @@ def parse_elf(path):
         # runpath stays None without DT_RUNPATH; an empty DT_RUNPATH still disables DT_RPATH.
         info = dict(interp=None, needed=[], soname=None, rpath=[], runpath=None)
         for kind, offset, _, size in segments:
+            if kind == PT_LOAD and offset + size > len(data):
+                raise ValueError("PT_LOAD segment extends beyond the file")
             if kind == PT_INTERP:
                 if info["interp"] is not None:
                     raise ValueError("ELF has multiple PT_INTERP segments")
@@ -756,27 +803,48 @@ def parse_elf(path):
                 if terminator == offset:
                     raise ValueError("PT_INTERP string is empty")
                 info["interp"] = data[offset:terminator].decode()
-        dynamic = next((row for row in segments if row[0] == PT_DYNAMIC), None)
-        if not dynamic:
+        dynamics = [row for row in segments if row[0] == PT_DYNAMIC]
+        if len(dynamics) > 1:
+            raise ValueError("ELF has multiple PT_DYNAMIC segments")
+        if not dynamics:
             return info
+        _, dyn_offset, _, dyn_filesz = dynamics[0]
+        dyn_end = dyn_offset + dyn_filesz
+        if dyn_end > len(data):
+            raise ValueError("PT_DYNAMIC segment extends beyond the file")
         entries, size = [], 16 if wide else 8
-        for position in range(dynamic[1], dynamic[1] + dynamic[3], size):
+        for position in range(dyn_offset, dyn_end - size + 1, size):
             tag, value = struct.unpack_from(endian + ("qQ" if wide else "iI"), data, position)
             if tag == 0:
                 break
             entries.append((tag, value))
         strtab = next((value for tag, value in entries if tag == DT_STRTAB), None)
-        base = next((offset - vaddr + strtab for kind, offset, vaddr, length in segments
-                     if strtab is not None and kind == PT_LOAD and vaddr <= strtab < vaddr + length),
-                    None)
-        if base is None:
+        strtab_segment = next(
+            (
+                (offset - vaddr + strtab, offset, offset + length)
+                for kind, offset, vaddr, length in segments
+                if strtab is not None
+                and kind == PT_LOAD
+                and vaddr <= strtab < vaddr + length
+            ),
+            None,
+        )
+        if strtab_segment is None:
             if entries:
                 raise ValueError("DT_STRTAB is outside every PT_LOAD segment")
             return info
+        base, seg_offset, seg_end = strtab_segment
+        if not (seg_offset <= base < seg_end):
+            raise ValueError("DT_STRTAB is outside every PT_LOAD segment")
 
         def string(offset):
-            end = data.find(b"\0", base + offset)
-            return data[base + offset:end].decode("utf-8", "replace")
+            pos = base + offset
+            if offset < 0 or not (seg_offset <= pos < seg_end):
+                raise ValueError("DT_STRTAB string offset is outside its PT_LOAD segment")
+            end = data.find(b"\0", pos, seg_end)
+            if end == -1:
+                raise ValueError("DT_STRTAB string is not NUL-terminated")
+            return data[pos:end].decode("utf-8", "replace")
 
         for tag, value in entries:
             if tag == DT_NEEDED:
@@ -795,8 +863,30 @@ def store_root(path):
 
 
 def search_dirs(entries, origin):
-    expanded = (entry.replace("${ORIGIN}", origin).replace("$ORIGIN", origin) for entry in entries)
-    return [entry for entry in expanded if entry.startswith("/")]
+    result = []
+    for entry in entries:
+        expanded = entry.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+        if "$" not in expanded and expanded.startswith("/"):
+            result.append(posixpath.normpath(expanded))
+    return result
+
+
+def check_search_paths(path, info, closure):
+    origin = os.path.dirname(os.path.realpath(path))
+    problems = []
+    for entry in info["rpath"] + (info["runpath"] or []):
+        expanded = entry.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+        if "$" in expanded:
+            problems.append(f"{path}: search path {entry} uses unsupported dynamic token")
+            continue
+        if not expanded.startswith("/"):
+            problems.append(f"{path}: search path {entry} is outside the closure")
+            continue
+        normalized = posixpath.normpath(expanded)
+        resolved = os.path.realpath(expanded)
+        if store_root(normalized) not in closure or store_root(resolved) not in closure:
+            problems.append(f"{path}: search path {entry} is outside the closure")
+    return problems
 
 
 def process_unit(executable, info, closure):
@@ -897,9 +987,7 @@ def abi(outputs, closure):
                     continue
                 if not info:
                     continue
-                for entry in info["rpath"] + (info["runpath"] or []):
-                    if entry.startswith("/") and store_root(entry) not in closure:
-                        problems.append(f"{path}: search path {entry} is outside the closure")
+                problems += check_search_paths(path, info, closure)
                 if info["interp"]:
                     problems += process_unit(path, info, closure)
     executables, found = entry_points(outputs, closure)
@@ -912,8 +1000,10 @@ def abi(outputs, closure):
         except ValueError as error:
             problems.append(str(error))
             continue
-        if info and info["interp"]:
-            problems += process_unit(path, info, closure)
+        if info:
+            problems += check_search_paths(real, info, closure)
+            if info["interp"]:
+                problems += process_unit(path, info, closure)
     return problems, [path for path, _ in executables]
 
 
@@ -1068,14 +1158,25 @@ def report():
         sys.exit(1)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Inspect, build, and report vug-gate merge policy candidates."
+    )
+    parser.add_argument(
+        "operation",
+        choices=("inspect", "build", "report"),
+        help="Pipeline stage to execute",
+    )
+    args = parser.parse_args(argv)
     candidate = json.loads(os.environ["CANDIDATE"])
-    match sys.argv[1]:
+    match args.operation:
         case "inspect":
             inspect(candidate)
         case "build":
             build(candidate, json.loads(os.environ["PACKAGES"]))
         case "report":
             report()
-        case _:
-            sys.exit("Unknown operation")
+
+
+if __name__ == "__main__":
+    main()

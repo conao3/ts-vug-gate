@@ -30,7 +30,6 @@ pkgs.runCommand "vug-smoke"
   }
   ''
     set -u
-    export HOME=$TMPDIR
     failed=0
     count=0
     while IFS= read -r exe; do
@@ -40,11 +39,15 @@ pkgs.runCommand "vug-smoke"
         continue
       fi
       count=$((count + 1))
+      run_dir=$(mktemp -d)
       status=0
-      timeout 20 "$exe" --version </dev/null >stdout 2>stderr || status=$?
+      (
+        cd "$run_dir" &&
+          HOME="$run_dir" timeout --kill-after=5 20 "$exe" --version </dev/null >"$run_dir/stdout" 2>"$run_dir/stderr"
+      ) || status=$?
       if [ "$status" -eq 124 ] || [ "$status" -eq 126 ] || [ "$status" -eq 127 ] \
-        || [ "$status" -ge 128 ] || grep -q 'error while loading shared libraries' stderr; then
-        echo "$exe: exit $status: $(head -c 300 stderr)" >&2
+        || [ "$status" -ge 128 ] || grep -q 'error while loading shared libraries' "$run_dir/stderr"; then
+        echo "$exe: exit $status: $(head -c 300 "$run_dir/stderr")" >&2
         failed=1
       fi
     done <"$executablesPath"

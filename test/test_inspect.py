@@ -583,8 +583,16 @@ class IsolatedChecksTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "executed 1 of 2"):
                 self.module.smoke(build, paths, [paths[0] + "/bin/a", paths[0] + "/bin/b"])
         request = json.loads(nix.call_args_list[0].args[nix.call_args_list[0].args.index("request") + 1])
+        eval_args = nix.call_args_list[0].args
+        self.assertIn("restrict-eval", eval_args)
+        self.assertIn("allowed-uris", eval_args)
+        self.assertIn(f"https://github.com/NixOS/nixpkgs/archive/{PINNED}.tar.gz", eval_args)
+        self.assertIn(f"vug-input={self.module.SMOKE}", eval_args)
         self.assertEqual(request["executables"], [paths[0] + "/bin/a", paths[0] + "/bin/b"])
-        self.assertNotIn("find", (Path(self.module.__file__).parent / "smoke.nix").read_text())
+        smoke_nix = (Path(self.module.__file__).parent / "smoke.nix").read_text()
+        self.assertNotIn("find", smoke_nix)
+        self.assertIn("mktemp -d", smoke_nix)
+        self.assertIn("--kill-after=5", smoke_nix)
 
     def test_elf_reader(self):
         binary = self.write(
@@ -1143,6 +1151,334 @@ pkgs.zlib // { meta.license.redistributable = false; }
         self.assertIsNone(self.module.elf(str(self.write(self.root / "out" / "bin" / "script", b"#!/bin/sh\n"))))
         problems = self.abi([str(self.root / "out")], set())
         self.assertTrue(any("unparseable ELF" in problem for problem in problems), problems)
+
+    def test_elf_boundary_and_origin_escape_checks(self):
+        short_header = self.write(self.root / "short-hdr", b"\x7fELF\x02\x01\x01" + b"\0" * 30)
+        with self.assertRaisesRegex(ValueError, "truncated ELF header"):
+            self.module.elf(short_header)
+
+        small_phent = bytearray(elf_bytes("/lib/ld.so"))
+        struct.pack_into("<H", small_phent, 54, 16)
+        with self.assertRaisesRegex(ValueError, "program header entry is too small"):
+            self.module.elf(self.write(self.root / "small-phent", small_phent))
+
+        oob_phdr = bytearray(elf_bytes("/lib/ld.so"))
+        struct.pack_into("<H", oob_phdr, 56, 200)
+        with self.assertRaisesRegex(ValueError, "program header table extends beyond the file"):
+            self.module.elf(self.write(self.root / "oob-phdr", oob_phdr))
+
+        base_elf = bytearray(elf_bytes("/lib/ld.so", ["libc.so.6"]))
+        struct.pack_into("<I", base_elf, 64 + 2 * 56, 2)
+        with self.assertRaisesRegex(ValueError, "multiple PT_DYNAMIC segments"):
+            self.module.elf(self.write(self.root / "dup-dyn", base_elf))
+
+        oob_dyn = bytearray(elf_bytes("/lib/ld.so", ["libc.so.6"]))
+        struct.pack_into("<Q", oob_dyn, 64 + 56 + 32, len(oob_dyn))
+        with self.assertRaisesRegex(ValueError, "PT_DYNAMIC segment extends beyond the file"):
+            self.module.elf(self.write(self.root / "oob-dyn", oob_dyn))
+
+        unterm_str = bytearray(elf_bytes(None, ["libc.so.6"]))
+        str_pos = unterm_str.index(b"libc.so.6\0")
+        struct.pack_into("<Q", unterm_str, 64 + 32, str_pos + len(b"libc.so.6"))
+        with self.assertRaisesRegex(ValueError, "DT_STRTAB string is not NUL-terminated"):
+            self.module.elf(self.write(self.root / "unterm-str", unterm_str))
+
+        oob_needed = bytearray(elf_bytes(None, ["libc.so.6"]))
+        dyn_off = struct.unpack_from("<Q", oob_needed, 64 + 56 + 8)[0]
+        struct.pack_into("<qQ", oob_needed, dyn_off, 1, len(oob_needed) + 100)
+        with self.assertRaisesRegex(ValueError, "DT_STRTAB string offset is outside its PT_LOAD segment"):
+            self.module.elf(self.write(self.root / "oob-needed", oob_needed))
+
+        glibc, zlib, loader = self.libraries()
+        app = self.store / "app"
+        closure = {str(glibc), str(zlib), str(app)}
+        escape = elf_bytes(
+            str(loader),
+            ["libc.so.6"],
+            runpath=f"{glibc}/lib:$ORIGIN/../../../tmp",
+        )
+        self.write(app / "bin/escape", escape)
+        problems = self.abi([str(app)], closure)
+        self.assertTrue(
+            any("search path $ORIGIN/../../../tmp is outside the closure" in p for p in problems),
+            problems,
+        )
+        (app / "bin/escape").unlink()
+
+        token_elf = elf_bytes(
+            str(loader),
+            ["libc.so.6"],
+            runpath=f"{glibc}/lib:${{PLATFORM}}/lib",
+        )
+        self.write(app / "bin/token", token_elf)
+        problems = self.abi([str(app)], closure)
+        self.assertTrue(
+            any("uses unsupported dynamic token" in p for p in problems),
+            problems,
+        )
+
+    def test_review_sanitizes_cells_duplicates_and_truncates_utf16_lines(self):
+        before = {
+            "packages/he/hello/versions/1.star": {
+                "note": "line1\r\nline2\rend",
+                "empty": "non-empty",
+                "pipe": "a|b`c",
+                "patches": [
+                    {"file": "dup.patch", "sha256": "1" * 64},
+                    {"file": "dup.patch", "sha256": "2" * 64},
+                ],
+            }
+        }
+        after = {
+            "packages/he/hello/versions/1.star": {
+                "note": "clean",
+                "empty": "",
+                "pipe": "x",
+                "patches": [
+                    {"file": "dup.patch", "sha256": "1" * 64},
+                    {"file": "dup.patch", "sha256": "9" * 64},
+                ],
+            }
+        }
+        rendered = self.module.review(before, after, {"hello"}, [])
+        self.assertNotIn("\r", rendered)
+        self.assertIn("| `note` | `line1 line2 end` | `clean` |", rendered)
+        self.assertIn("| `empty` | `non-empty` | (empty) |", rendered)
+        self.assertIn("| `pipe` | `a\\|b'c` | `x` |", rendered)
+        self.assertIn(f"| `patches[dup.patch#2].sha256` | `{'2' * 64}` | `{'9' * 64}` |", rendered)
+
+        many_before = {}
+        many_after = {}
+        for index in range(110):
+            key = f"packages/he/hello/versions/{index}.star"
+            many_before[key] = {"emoji": "a"}
+            many_after[key] = {"emoji": "\U0001f980" * 350}
+        truncated = self.module.review(many_before, many_after, {"hello"}, [])
+        self.assertTrue(truncated.endswith("\n\nThe evaluated difference is truncated."))
+        utf16_units = len(truncated.encode("utf-16-le")) // 2
+        self.assertLessEqual(utf16_units, self.module.REVIEW_LIMIT)
+        body = truncated.removesuffix("\n\nThe evaluated difference is truncated.")
+        for line in body.splitlines():
+            if line.startswith("|"):
+                self.assertTrue(line.endswith("|"), line)
+                self.assertEqual(line.count("`") % 2, 0, line)
+
+    def test_nix32_roundtrip_and_padding_properties(self):
+        rng = __import__("random").Random(20261222)
+
+        def nix32_encode(raw: bytes) -> str:
+            chars = (len(raw) * 8 + 4) // 5
+            out = []
+            for n in range(chars - 1, -1, -1):
+                bit = n * 5
+                index, offset = divmod(bit, 8)
+                value = raw[index] >> offset
+                if index + 1 < len(raw):
+                    value |= raw[index + 1] << (8 - offset)
+                out.append(self.module.NIX32[value & 0x1F])
+            return "".join(out)
+
+        samples = [b"\x00" * 32, b"\xff" * 32, b"\x00" * 20, b"\xff" * 20]
+        for size in (20, 32):
+            for _ in range(100):
+                samples.append(rng.randbytes(size))
+        for raw in samples:
+            encoded = nix32_encode(raw)
+            self.assertEqual(self.module.nix32_decode(encoded), raw)
+
+        valid_32 = nix32_encode(b"\xff" * 32)
+        for bad_digit in (2, 3, 4, 16, 31):
+            mutated = self.module.NIX32[bad_digit] + valid_32[1:]
+            with self.assertRaisesRegex(ValueError, "Invalid nix32 hash"):
+                self.module.nix32_decode(mutated)
+        for invalid_char in ("e", "o", "t", "u"):
+            with self.assertRaises(ValueError):
+                self.module.nix32_decode(invalid_char + valid_32[1:])
+
+    def test_report_paths_and_cli_guard(self):
+        output_file = self.root / "github-output.txt"
+        identity = {
+            "base_sha": PINNED,
+            "head_sha": "b" * 40,
+            "tree_oid": "c" * 40,
+            "policy_digest": "d" * 64,
+        }
+        passed_row = {
+            "status": "passed",
+            "records": {"packages/he/hello/versions/2.12.2.star": {"out": "/nix/store/x"}},
+            "nar": {"/nix/store/x": "sha256-x"},
+            "executed": 1,
+            "drvs": {},
+            "wired": {},
+            "rebuilt": False,
+        }
+
+        def read_outputs():
+            parsed = {}
+            for line in output_file.read_text().splitlines():
+                key, value = line.split("=", 1)
+                parsed[key] = json.loads(value)
+            return parsed
+
+        (self.module.TEMP / "inspection.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "identity": identity,
+                    "core_packages": ["vug"],
+                    "changes": [],
+                    "required_checks": [{"check": c, "target": "hello"} for c in (1, 3, 4, 5, 6, 7, 8)],
+                    "results": [
+                        {"check": c, "target": "hello", "identity": identity, "status": "passed"}
+                        for c in (1, 3, 4, 5)
+                    ],
+                }
+            )
+        )
+        self.module.PLAN.write_text(
+            json.dumps(
+                {
+                    "impacted": ["hello"],
+                    "reverse": {"hello": []},
+                    "wired": {},
+                    "empty": [],
+                    "review": "### Evaluated record changes",
+                }
+            )
+        )
+        output_file.write_text("")
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GITHUB_OUTPUT": str(output_file),
+                    "PRIMARY": json.dumps({"hello": passed_row}),
+                    "REPEAT": json.dumps({"hello": passed_row | {"rebuilt": True}}),
+                    "CANDIDATE": json.dumps({"id": "job-1", **identity}),
+                },
+            ),
+            mock.patch.object(self.module, "decide", return_value={"Decision": "requires_approval"}) as decide_mock,
+        ):
+            self.module.report()
+        self.assertEqual(
+            read_outputs(),
+            {"decision": "requires_approval", "review": "### Evaluated record changes"},
+        )
+        reported_results = decide_mock.call_args.args[0]["results"]
+        self.assertTrue(
+            {(row["check"], row["status"]) for row in reported_results}
+            >= {(6, "passed"), (7, "passed"), (8, "passed")}
+        )
+
+        removed = {
+            "packages/he/hello/package.star": sample_metadata(),
+            "packages/he/hello/versions/2.12.2.star": sample_record(),
+        }
+        changes = [
+            {"path": path, "before": {"mode": "100644", "evaluated": val}, "after": None}
+            for path, val in removed.items()
+        ]
+        output_file.write_text("")
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GITHUB_OUTPUT": str(output_file),
+                    "PRIMARY": "{}",
+                    "REPEAT": "{}",
+                    "CANDIDATE": json.dumps({"id": "job-del", **identity}),
+                },
+            ),
+            mock.patch.object(self.module, "prepare", return_value=(identity, changes, 0, {}, removed)),
+            mock.patch.object(
+                self.module,
+                "decide",
+                side_effect=[
+                    {"AffectedPackages": ["hello"], "Scope": "requires_approval"},
+                    {"Decision": "requires_approval"},
+                ],
+            ) as decide_del,
+            mock.patch.object(
+                self.module,
+                "vug",
+                return_value={
+                    "Results": [self.module.record(c, "hello", identity, "passed") for c in (3, 4, 5)]
+                },
+            ),
+        ):
+            self.module.inspect({})
+            output_file.write_text("")
+            self.module.report()
+        self.assertEqual(read_outputs()["decision"], "requires_approval")
+        del_checks = {
+            (row["check"], row["status"])
+            for row in decide_del.call_args_list[1].args[0]["results"]
+            if row["target"] == "hello"
+        }
+        self.assertTrue({(6, "passed"), (7, "passed"), (8, "passed")} <= del_checks)
+
+        (self.module.TEMP / "inspection.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "identity": identity,
+                    "core_packages": ["vug"],
+                    "changes": [],
+                    "required_checks": [{"check": 1, "target": "."}],
+                    "results": [{"check": 1, "target": ".", "identity": identity, "status": "failed"}],
+                }
+            )
+        )
+        self.module.PLAN.write_text(json.dumps({"impacted": [], "reverse": {}, "review": ""}))
+        output_file.write_text("")
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GITHUB_OUTPUT": str(output_file),
+                    "PRIMARY": "",
+                    "REPEAT": "",
+                    "CANDIDATE": json.dumps({"id": "job-fail", **identity}),
+                },
+            ),
+            mock.patch.object(self.module, "decide", side_effect=AssertionError("decide ran")),
+        ):
+            self.module.report()
+        self.assertEqual(read_outputs(), {"decision": "reject", "review": ""})
+
+        output_file.write_text("")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GITHUB_OUTPUT": str(output_file),
+                "PRIMARY": "",
+                "REPEAT": "",
+                "CANDIDATE": json.dumps(identity),
+            },
+        ):
+            with self.assertRaises(SystemExit) as exited:
+                self.module.report()
+            self.assertEqual(exited.exception.code, 1)
+
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "inspect.py"
+        clean_env = {k: v for k, v in os.environ.items() if k != "CANDIDATE"}
+        help_res = subprocess.run(
+            [__import__("sys").executable, str(script_path), "--help"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("inspect", help_res.stdout)
+        no_arg_res = subprocess.run(
+            [__import__("sys").executable, str(script_path)],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(no_arg_res.returncode, 2)
+        self.assertNotIn("KeyError", no_arg_res.stderr)
+        self.assertNotIn("IndexError", no_arg_res.stderr)
 
 
 if __name__ == "__main__":
