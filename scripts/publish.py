@@ -27,6 +27,20 @@ spec.loader.exec_module(gate)
 
 CACHE_INFO = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 41\n"
 NAR_KEY = re.compile(r"nar/[a-z0-9]+\.nar\.zst")
+BRANCH_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,254}")
+MULTIPART_ETAG = re.compile(r"[0-9a-f]{32}-[1-9][0-9]*")
+
+
+def valid_branch(name):
+    return (
+        isinstance(name, str)
+        and bool(BRANCH_NAME.fullmatch(name))
+        and not name.endswith(("/", "."))
+        and ".." not in name
+        and "//" not in name
+        and "@{" not in name
+        and not any(part.startswith(".") or part.endswith(".lock") for part in name.split("/"))
+    )
 
 
 def payload(raw):
@@ -44,6 +58,8 @@ def payload(raw):
             raise ValueError("Expected a full base commit SHA")
     if "pr" in request and (type(request["pr"]) is not int or request["pr"] < 1):
         raise ValueError("Expected a positive pull request number")
+    if "branch" in request and not valid_branch(request["branch"]):
+        raise ValueError("Expected a valid Git branch name")
     if "packages" in request:
         packages = request["packages"]
         if not isinstance(packages, list) or not all(
@@ -56,10 +72,14 @@ def payload(raw):
 def registry(request, work):
     objects = work / "objects.git"
     sha, base = request["sha"], request.get("base_sha")
+    branch = request.get("branch", "master")
+    if not valid_branch(branch):
+        raise ValueError("Expected a valid Git branch name")
+    ref = f"refs/heads/{branch}"
     gate.command("git", "init", "--bare", objects, stdout=subprocess.DEVNULL)
     gate.git("fetch", "--no-tags", f"https://github.com/{request['repo']}.git",
-             "+refs/heads/master:refs/heads/master", sha, *([base] if base else []), objects=objects)
-    gate.git("merge-base", "--is-ancestor", sha, "refs/heads/master", objects=objects)
+             f"+{ref}:{ref}", sha, *([base] if base else []), objects=objects)
+    gate.git("merge-base", "--is-ancestor", "--end-of-options", sha, ref, objects=objects)
     entries = gate.tree(sha, objects)
     root = work / "candidate"
     gate.materialize(entries, root, objects)
@@ -119,12 +139,17 @@ class NoRedirect(HTTPRedirectHandler):
 HTTP = build_opener(NoRedirect())
 
 
-def request_http(method, url, headers=None, data=None):
+def request_http(method, url, headers=None, data=None, *, max_bytes=1_048_576, read_body=True):
     merged = {"User-Agent": "vug-gate-publish/1.0", **(headers or {})}
     request = Request(url, data=data, headers=merged, method=method)
     try:
         with HTTP.open(request, timeout=60) as response:
-            return response.status, response.headers, response.read() if method == "GET" else b""
+            if method != "GET" or not read_body:
+                return response.status, response.headers, b""
+            chunk = response.read(max_bytes + 1)
+            if len(chunk) > max_bytes:
+                raise ValueError(f"HTTP response from {url} exceeds {max_bytes} bytes")
+            return response.status, response.headers, chunk
     except HTTPError as error:
         with error:
             return error.code, error.headers, b""
@@ -141,7 +166,7 @@ def uncached(paths):
         url = f"{gate.CACHE}/{narinfo_key(path)}"
         status, _, _ = request_http("HEAD", url)
         if status in (403, 405):
-            status, _, _ = request_http("GET", url)
+            status, _, _ = request_http("GET", url, read_body=False)
         if status not in (200, 404):
             raise ValueError(f"Upstream cache returned HTTP {status} for {narinfo_key(path)}")
         return status == 404
@@ -244,9 +269,17 @@ def compare_narinfo(actual, expected, key):
 def upload_nar(r2, key, file):
     status, headers, _ = r2.request("HEAD", key)
     if status == 200:
+        etag = headers.get("ETag", "").strip('"')
+        if MULTIPART_ETAG.fullmatch(etag):
+            remote_length = headers.get("Content-Length")
+            if remote_length is None:
+                raise ValueError(f"{key}: multipart NAR object on R2 is missing Content-Length")
+            if remote_length != str(file.stat().st_size):
+                raise ValueError(f"{key}: conflicting multipart NAR size on R2")
+            return
         with file.open("rb") as body:
             local_md5 = hashlib.file_digest(body, lambda: hashlib.md5(usedforsecurity=False))
-        if headers.get("ETag", "").strip('"') != local_md5.hexdigest():
+        if etag != local_md5.hexdigest():
             raise ValueError(f"{key}: conflicting NAR content on R2")
     elif status == 404:
         r2.put(key, file, "application/x-nix-nar", ("If-None-Match", "*"))

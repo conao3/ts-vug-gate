@@ -55,14 +55,17 @@ class PublishCacheTest(unittest.TestCase):
                 self.assertEqual(stream.read(), b"sample")
 
     def test_filters_upstream_closure_and_falls_back_to_get(self):
-        def response(method, url):
+        def response(method, url, **kwargs):
             if url.endswith(FIRST_KEY):
                 return (405 if method == "HEAD" else 200), {}, b""
             return 404, {}, b""
 
         with mock.patch.object(publish, "request_http", side_effect=response) as http:
             self.assertEqual(publish.uncached([SECOND, FIRST]), [SECOND])
-        self.assertIn(mock.call("GET", f"{publish.gate.CACHE}/{FIRST_KEY}"), http.call_args_list)
+        self.assertIn(
+            mock.call("GET", f"{publish.gate.CACHE}/{FIRST_KEY}", read_body=False),
+            http.call_args_list,
+        )
         with mock.patch.object(publish, "request_http", return_value=(503, {}, b"")):
             with self.assertRaisesRegex(ValueError, "HTTP 503"):
                 publish.uncached([FIRST])
@@ -200,6 +203,133 @@ class PublishCacheTest(unittest.TestCase):
             work = Path(tmp)
             with self.assertRaises(subprocess.CalledProcessError):
                 publish.registry(request, work)
-            git.assert_called_with("merge-base", "--is-ancestor", request["sha"], "refs/heads/master",
-                                   objects=work / "objects.git")
+            git.assert_called_with(
+                "merge-base",
+                "--is-ancestor",
+                "--end-of-options",
+                request["sha"],
+                "refs/heads/master",
+                objects=work / "objects.git",
+            )
             materialize.assert_not_called()
+
+    def test_supports_optional_branch_and_rejects_invalid_refs_and_git_oids(self):
+        custom = publish.payload('{"repo":"example/registry","branch":"main","sha":"' + "a" * 40 + '"}')
+        self.assertEqual(custom["branch"], "main")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(publish.gate, "command"),
+            mock.patch.object(publish.gate, "git", side_effect=[None, None]) as git,
+            mock.patch.object(publish.gate, "tree", return_value={}),
+            mock.patch.object(publish.gate, "materialize"),
+            mock.patch.object(publish.gate, "check_tree", return_value=(0, {})),
+        ):
+            work = Path(tmp)
+            publish.registry(custom, work)
+            self.assertEqual(
+                git.call_args_list[0],
+                mock.call("fetch", "--no-tags", "https://github.com/example/registry.git",
+                          "+refs/heads/main:refs/heads/main", "a" * 40, objects=work / "objects.git"),
+            )
+            self.assertEqual(
+                git.call_args_list[1],
+                mock.call("merge-base", "--is-ancestor", "--end-of-options", "a" * 40,
+                          "refs/heads/main", objects=work / "objects.git"),
+            )
+        for bad_branch in ("", "-option", "--upload-pack=evil", "a..b", "a//b", "foo.lock", ".hidden", "main/"):
+            raw = '{"repo":"example/registry","branch":' + __import__("json").dumps(bad_branch) + ',"sha":"' + "a" * 40 + '"}'
+            with self.assertRaisesRegex(ValueError, "valid Git branch"):
+                publish.payload(raw)
+        for bad_oid in ("--help", "-n", "not-a-sha"):
+            with self.assertRaisesRegex(ValueError, "Expected a full Git"):
+                publish.gate.object_bytes(bad_oid, Path("/tmp/unused"))
+            with self.assertRaisesRegex(ValueError, "Expected a full Git"):
+                publish.gate.tree(bad_oid, Path("/tmp/unused"))
+
+    def test_http_body_limit_and_no_body_fallback(self):
+        class FakeResponse:
+            status = 200
+            headers = {}
+
+            def __init__(self, body: bytes):
+                self._stream = io.BytesIO(body)
+                self.read_calls = 0
+
+            def read(self, amt=None):
+                self.read_calls += 1
+                return self._stream.read(amt)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        unread = FakeResponse(b"large-ignored-payload")
+        with mock.patch.object(publish.HTTP, "open", return_value=unread):
+            status, _, data = publish.request_http("GET", "https://cache.example.test/x", read_body=False)
+            self.assertEqual((status, data, unread.read_calls), (200, b"", 0))
+        with mock.patch.object(publish.HTTP, "open", return_value=FakeResponse(b"x" * 17)):
+            with self.assertRaisesRegex(ValueError, "exceeds 16 bytes"):
+                publish.request_http("GET", "https://cache.example.test/x", max_bytes=16)
+        with mock.patch.object(publish.HTTP, "open", return_value=FakeResponse(b"x" * 16)):
+            status, _, data = publish.request_http("GET", "https://cache.example.test/x", max_bytes=16)
+            self.assertEqual((status, len(data)), (200, 16))
+
+    def test_multipart_etag_and_validation_and_key_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "example.nar.zst"
+            file.write_bytes(b"nar content")
+            client = mock.Mock()
+            mp_etag = f'"{("a" * 32)}-2"'
+            client.request.return_value = 200, {"ETag": mp_etag, "Content-Length": str(len(b"nar content"))}, b""
+            publish.upload_nar(client, "nar/abc.nar.zst", file)
+            client.put.assert_not_called()
+            client.request.return_value = 200, {"ETag": mp_etag, "Content-Length": "999"}, b""
+            with self.assertRaisesRegex(ValueError, "conflicting multipart NAR size"):
+                publish.upload_nar(client, "nar/abc.nar.zst", file)
+            client.request.return_value = 200, {"ETag": mp_etag}, b""
+            with self.assertRaisesRegex(ValueError, "missing Content-Length"):
+                publish.upload_nar(client, "nar/abc.nar.zst", file)
+
+        for bad_url in ("http://c.test", "https://u:p@c.test", "https://c.test?q=1", "https://c.test#f", "https:///nohost"):
+            with self.assertRaisesRegex(ValueError, "HTTPS cache URL"):
+                publish.https_url(bad_url)
+        for bad_ep in ("https://s3.example.test/UPPER", "https://s3.example.test/a/b"):
+            with self.assertRaisesRegex(ValueError, "optional bucket path"):
+                publish.R2(bad_ep, "access", "secret")
+        with self.assertRaisesRegex(ValueError, "Missing R2 credentials"):
+            publish.R2("https://s3.example.test/cache", "", "secret")
+        for bad_key in ("no-colon", ":abc=", "bad name:abc=", "good:not_base64!"):
+            with self.assertRaisesRegex(ValueError, "standard Nix cache key"):
+                publish.key_name(bad_key)
+
+        version = "packages/he/hello/versions/1.star"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(publish, "registry", return_value=(Path(tmp), {version: (sample_record("1"), sample_metadata())})),
+            mock.patch.object(publish.gate, "resolve", return_value=({"out": FIRST}, "/nix/store/" + "c" * 32 + "-hello.drv", {})),
+            mock.patch.object(publish.gate, "path_info", return_value={FIRST: {}}),
+            mock.patch.object(publish, "uncached", return_value=[FIRST]),
+            mock.patch.dict(__import__("os").environ, {"VUG_CACHE_SIGNING_KEY": "key-a:AAAA=", "VUG_CACHE_PUBLIC_KEY": "key-b:BBBB="}),
+        ):
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                publish.publish({}, Path(tmp))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            seen = []
+
+            def failing_nix(*args, **kwargs):
+                if args[:2] == ("store", "sign"):
+                    seen.append(Path(args[3]))
+                    self.assertTrue(seen[0].is_file())
+                    raise subprocess.CalledProcessError(1, "nix store sign")
+                return ""
+
+            with mock.patch.object(publish.gate, "nix", side_effect=failing_nix):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    publish.export_cache([FIRST], work / "cache", "cache-1:SECRET=")
+            self.assertEqual(len(seen), 1)
+            self.assertFalse(seen[0].exists())
+            self.assertEqual(list(work.iterdir()), [])

@@ -811,7 +811,7 @@ export class MergeQueue extends DurableObject<Env> {
       const configuredPublishRepo = publishRepoId(this.env)
       if (!this.isMergeHalted() && configuredPublishRepo === attempt.target.repo_id) {
         try {
-          await this.github.dispatchPublish(attempt.target, attempt.candidate, sha)
+          await this.github.dispatchPublish(target, attempt.candidate, sha)
           console.log(JSON.stringify({ event: "publish_dispatched", ...detail, sha }))
         } catch (error) {
           console.log(

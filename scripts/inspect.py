@@ -62,11 +62,15 @@ def git(*args, objects=OBJECTS, **kwargs):
 
 
 def object_bytes(oid, objects):
-    return git("cat-file", "blob", oid, objects=objects, capture_output=True)
+    if not isinstance(oid, str) or not HEX.fullmatch(oid):
+        raise ValueError("Expected a full Git object ID")
+    return git("cat-file", "--end-of-options", "blob", oid, objects=objects, capture_output=True)
 
 
 def tree(sha, objects=OBJECTS):
-    data = git("ls-tree", "-r", "-z", sha, objects=objects, capture_output=True)
+    if not isinstance(sha, str) or not HEX.fullmatch(sha):
+        raise ValueError("Expected a full Git commit ID")
+    data = git("ls-tree", "-r", "-z", "--end-of-options", sha, objects=objects, capture_output=True)
     entries = {}
     for row in data.split(b"\0")[:-1]:
         header, path = row.split(b"\t", 1)
@@ -124,7 +128,7 @@ def prepare(request):
         raise ValueError("Expected full Git commit IDs")
     command("git", "init", "--bare", OBJECTS, stdout=subprocess.DEVNULL)
     git("fetch", "--no-tags", f"https://github.com/{repo}.git", base, head)
-    git("merge-base", "--is-ancestor", base, head)
+    git("merge-base", "--is-ancestor", "--end-of-options", base, head)
     tree_oid = git("rev-parse", f"{head}^{{tree}}", text=True, capture_output=True).strip()
     policy_digest = hashlib.sha256(POLICY.read_bytes()).hexdigest()
     identity = dict(base_sha=base, head_sha=head, tree_oid=tree_oid, policy_digest=policy_digest)

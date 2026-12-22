@@ -868,6 +868,40 @@ it("only squashes a matching candidate with the inspection App's successful chec
     }),
   )
   expect(await github.mergeState(merger, 990)).toEqual({ merged: true, sha: sha("c") })
+
+  const dispatchedPublishes: unknown[] = []
+  let interceptPublish = true
+  try {
+    network.use(
+      http.post(`${actions}/workflows/publish-cache.yml/dispatches`, async ({ request }) => {
+        if (!interceptPublish) return undefined
+        const body = z
+          .object({ ref: z.string(), inputs: z.object({ publish: z.string() }) })
+          .parse(await request.json())
+        dispatchedPublishes.push(JSON.parse(body.inputs.publish))
+        return new HttpResponse(null, { status: 204 })
+      }),
+    )
+    await github.dispatchPublish({ ...inspection, branch: "main" }, candidate, sha("c"))
+    await github.dispatchPublish(inspection, candidate, sha("c"))
+    expect(dispatchedPublishes).toEqual([
+      {
+        repo: "example/packages",
+        branch: "main",
+        base_sha: candidate.base_sha,
+        sha: sha("c"),
+        pr: candidate.pr,
+      },
+      {
+        repo: "example/packages",
+        base_sha: candidate.base_sha,
+        sha: sha("c"),
+        pr: candidate.pr,
+      },
+    ])
+  } finally {
+    interceptPublish = false
+  }
 })
 
 it("passes the four strict-branch-protection gate tests end-to-end", async () => {
@@ -1212,7 +1246,13 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect(publishes).toEqual([
     {
       ref: config.MANAGEMENT_REF,
-      publish: { repo: "example/strict-packages", base_sha: baseSha, sha: mergedShaOf(10), pr: 10 },
+      publish: {
+        repo: "example/strict-packages",
+        branch: "master",
+        base_sha: baseSha,
+        sha: mergedShaOf(10),
+        pr: 10,
+      },
     },
   ])
   // The closed-PR webhook after the merge keeps the last decision instead of a failed notice

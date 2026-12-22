@@ -577,12 +577,13 @@ export class GitHub {
     )
   }
 
-  async dispatchPublish(target: Target, candidate: Candidate, sha: string) {
+  async dispatchPublish(target: Target & { branch?: string }, candidate: Candidate, sha: string) {
     await this.managedRun(`workflows/${publishWorkflow}/dispatches`, "POST", {
       ref: managementRef(this.env),
       inputs: {
         publish: JSON.stringify({
           repo: target.repo,
+          ...(target.branch ? { branch: target.branch } : {}),
           base_sha: candidate.base_sha,
           sha,
           pr: candidate.pr,
