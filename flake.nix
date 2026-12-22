@@ -13,6 +13,7 @@
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
+        "aarch64-linux"
         "aarch64-darwin"
       ];
       imports = [ inputs.treefmt-nix.flakeModule ];
@@ -35,7 +36,29 @@
               exec node node_modules/vite-plus/bin/vp "$@"
             '';
           };
-          src = pkgs.lib.cleanSource ./.;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./package.json
+              ./pnpm-lock.yaml
+              ./pnpm-workspace.yaml
+              ./policy
+              ./scripts
+              ./src
+              ./tsconfig.json
+              ./vite.config.ts
+              ./wrangler.jsonc
+            ];
+          };
+          pythonCheckSrc = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./.github/workflows
+              ./policy
+              ./scripts
+              ./test
+            ];
+          };
           runWorker = pkgs.writeShellScript "run-vug-gate" ''
             session_dir=$(mktemp -d)
             trap 'rm -rf -- "$session_dir"' EXIT
@@ -50,6 +73,16 @@
             projectRootFile = "flake.nix";
             programs.nixfmt.enable = true;
           };
+          checks.python-tests =
+            pkgs.runCommand "vug-gate-python-tests"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+              }
+              ''
+                cd ${pythonCheckSrc}
+                PYTHONDONTWRITEBYTECODE=1 RUNNER_TEMP="$TMPDIR" python3 -m unittest discover -s test -p 'test_*.py'
+                touch "$out"
+              '';
           devShells.default = pkgs.mkShell {
             packages = [
               node

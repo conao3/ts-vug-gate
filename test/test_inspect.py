@@ -1480,6 +1480,19 @@ pkgs.zlib // { meta.license.redistributable = false; }
         self.assertNotIn("KeyError", no_arg_res.stderr)
         self.assertNotIn("IndexError", no_arg_res.stderr)
 
+    def test_workflows_pin_matching_vug_commit_sha(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        workflows = repo_root / ".github" / "workflows"
+        pattern = re.compile(
+            r"^\s*VUG:\s*(github:conao3/rust-vug/([0-9a-f]{40}))\s*$",
+            re.MULTILINE,
+        )
+        merge_matches = pattern.findall((workflows / "merge-policy.yml").read_text())
+        publish_matches = pattern.findall((workflows / "publish-cache.yml").read_text())
+        self.assertEqual(len(merge_matches), 1)
+        self.assertEqual(len(publish_matches), 1)
+        self.assertEqual(merge_matches[0][0], publish_matches[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

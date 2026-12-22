@@ -1,4 +1,6 @@
+/.claude-dev/
 /.dev.vars*
+/.direnv/
 /.env*
 /.wrangler/
 /dist/

@@ -1,11 +1,20 @@
 import { spawnSync } from "node:child_process"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs"
+import { resolve } from "node:path"
 
 const runGit = (...args) => spawnSync("git", args, { encoding: "utf8" })
 const workspace = runGit("rev-parse", "--show-toplevel")
+const gitDir = runGit("rev-parse", "--git-dir")
+const commonDir = runGit("rev-parse", "--git-common-dir")
+const isLinkedWorktree =
+  gitDir.status === 0 &&
+  commonDir.status === 0 &&
+  realpathSync(resolve(gitDir.stdout.trim())) !== realpathSync(resolve(commonDir.stdout.trim()))
+
 if (
   workspace.status === 0 &&
   workspace.stdout.trim() === process.cwd() &&
+  !isLinkedWorktree &&
   runGit("config", "--get", "core.hooksPath").status !== 0
 ) {
   mkdirSync(".vite-hooks", { recursive: true })

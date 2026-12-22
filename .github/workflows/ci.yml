@@ -5,14 +5,21 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1
       - uses: cachix/install-nix-action@v32.1.1
+      - run: nix fmt -- --fail-on-change
+      - run: nix flake check
       - run: nix develop --command pnpm install --frozen-lockfile
       - run: nix develop --command vp run check
       - run: nix build
