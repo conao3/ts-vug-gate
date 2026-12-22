@@ -13,8 +13,9 @@ const keys = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks`))
 const MAX_WEBHOOK_BYTES = 5 * 1024 * 1024
 const MAX_RESULT_BYTES = 256 * 1024
 const envelope = z.object({
-  repository: z.object({ id }),
+  repository: z.object({ id, default_branch: z.string().min(1).optional() }),
   number: id.optional(),
+  ref: z.string().optional(),
 })
 
 class BodyTooLargeError extends Error {
@@ -145,6 +146,21 @@ export default {
       const parsed = envelope.safeParse(json)
       if (!parsed.success || (kind === "pull_request" && !parsed.data.number)) {
         return new Response("Invalid event", { status: 400 })
+      }
+      if (
+        kind === "push" &&
+        parsed.data.ref !== undefined &&
+        parsed.data.repository.default_branch !== undefined &&
+        parsed.data.ref !== `refs/heads/${parsed.data.repository.default_branch}`
+      ) {
+        return new Response(null, { status: 204 })
+      }
+      if (
+        kind === "push" &&
+        parsed.data.ref !== undefined &&
+        !parsed.data.ref.startsWith("refs/heads/")
+      ) {
+        return new Response(null, { status: 204 })
       }
       return stub.fetch("https://queue.internal/intake", {
         method: "POST",

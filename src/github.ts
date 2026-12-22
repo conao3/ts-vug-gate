@@ -51,6 +51,8 @@ export class GithubError extends Error {
     readonly status: number,
     method: string,
     path: string,
+    readonly retryAfter?: number,
+    readonly rateLimited = false,
   ) {
     super(`GitHub ${method} ${path} returned ${status}`)
   }
@@ -91,8 +93,24 @@ export class GitHub {
       signal: AbortSignal.timeout(10_000),
     })
     if (!response.ok) {
+      const retryHeader = response.headers.get("retry-after")
+      const resetHeader = response.headers.get("x-ratelimit-reset")
+      const remainingHeader = response.headers.get("x-ratelimit-remaining")
+      let retryAfter: number | undefined
+      if (retryHeader !== null && /^[0-9]+$/.test(retryHeader.trim())) {
+        retryAfter = Math.max(1, Number(retryHeader.trim()))
+      } else if (
+        remainingHeader?.trim() === "0" &&
+        resetHeader !== null &&
+        /^[0-9]+$/.test(resetHeader.trim())
+      ) {
+        retryAfter = Math.max(1, Number(resetHeader.trim()) - Math.floor(Date.now() / 1000))
+      }
+      const rateLimited =
+        response.status === 429 ||
+        (response.status === 403 && (retryAfter !== undefined || remainingHeader?.trim() === "0"))
       await response.body?.cancel()
-      throw new GithubError(response.status, method, path)
+      throw new GithubError(response.status, method, path, retryAfter, rateLimited)
     }
     return response.status === 204 || response.status === 202 ? undefined : response.json()
   }

@@ -1689,3 +1689,326 @@ it("enforces path, method, body size, OIDC claim checks, binding validation, and
     }),
   ).toBe(true)
 })
+
+it("isolates failing PR entries, retries rate-limited dispatches, queues multiple superseded heads, filters non-default pushes, garbage-collects inactive rows, and schedules authors fairly", async () => {
+  // 1. Non-default branch push is ignored; default branch push only refreshes active rows
+  const signPush = async (body: string) => {
+    const encoder = new TextEncoder()
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(config.GITHUB_WEBHOOK_SECRET),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    )
+    const signature = Buffer.from(
+      await crypto.subtle.sign("HMAC", key, encoder.encode(body)),
+    ).toString("hex")
+    return `sha256=${signature}`
+  }
+  const featurePush = JSON.stringify({
+    ref: "refs/heads/feature",
+    repository: { id: 99, default_branch: "master" },
+  })
+  const featureRes = await worker.fetch("https://example.test/webhook", {
+    method: "POST",
+    body: featurePush,
+    headers: {
+      "x-hub-signature-256": await signPush(featurePush),
+      "x-github-event": "push",
+    },
+  })
+  expect(featureRes.status).toBe(204)
+
+  const tagPush = JSON.stringify({
+    ref: "refs/tags/v1.0.0",
+    repository: { id: 99 },
+  })
+  expect(
+    (
+      await worker.fetch("https://example.test/webhook", {
+        method: "POST",
+        body: tagPush,
+        headers: {
+          "x-hub-signature-256": await signPush(tagPush),
+          "x-github-event": "push",
+        },
+      })
+    ).status,
+  ).toBe(204)
+
+  const pushQueue = config.QUEUE.getByName("push-filter-gc")
+  snapshots.set(81, { author: 181, head: sha("1") })
+  snapshots.set(82, { author: 182, head: sha("2") })
+  await intake(pushQueue, 81)
+  await intake(pushQueue, 82)
+  await alarms(2, pushQueue)
+  // PR 81 is running, PR 82 is waiting. Close PR 82 so it becomes inactive immediately.
+  closed.add(82)
+  await intake(pushQueue, 82)
+  await alarms(2, pushQueue)
+  expect((await entries(pushQueue)).find((row) => row.pr === 82)?.phase).toBe("inactive")
+  expect(
+    (
+      await pushQueue.fetch("https://example.test/intake", {
+        method: "POST",
+        body: JSON.stringify({ repo: 99 }),
+      })
+    ).status,
+  ).toBe(202)
+  const refreshFlags = await runInDurableObject(pushQueue, (_instance, state) =>
+    state.storage.sql
+      .exec<{ pr: number; refresh: number }>("SELECT pr, refresh FROM queue ORDER BY pr")
+      .toArray(),
+  )
+  expect(refreshFlags).toEqual([
+    { pr: 81, refresh: 1 },
+    { pr: 82, refresh: 0 },
+  ])
+
+  // 2. Inactive row garbage collection after retention period and clean recreate on reopen
+  await runInDurableObject(pushQueue, (_instance, state) => {
+    state.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(entry, '$.updatedAt', ?) WHERE pr = 82",
+      Date.now() - 8 * 24 * 60 * 60 * 1_000,
+    )
+  })
+  await alarms(2, pushQueue)
+  expect((await entries(pushQueue)).some((row) => row.pr === 82)).toBe(false)
+  closed.delete(82)
+  await intake(pushQueue, 82)
+  await alarms(3, pushQueue)
+  expect((await entries(pushQueue)).find((row) => row.pr === 82)?.phase).toBe("waiting")
+
+  // 3. Head-of-line blocking immunity: broken PR check (404/422) or 503 does not block another repository's PR
+  const holQueue = config.QUEUE.getByName("hol-isolation")
+  snapshots.set(83, { author: 183, head: sha("3") })
+  await intake(holQueue, 83)
+  await alarms(2, holQueue)
+  snapshots.set(83, { author: 183, head: sha("4") })
+  await intake(holQueue, 83)
+
+  const strictRepo = `${origin}/repos/example/strict-packages`
+  let failPr83Check = true
+  let failPr84Snapshot = true
+  network.use(
+    http.patch(`${repo}/check-runs/:id`, ({ request, params }) => {
+      if (!failPr83Check) return undefined
+      const id = Number(params.id)
+      const before = checks.findLast((entry) => entry.id === id)
+      if (before?.external_id === "99:83") {
+        void request.body?.cancel()
+        return new HttpResponse(null, { status: 404 })
+      }
+      return undefined
+    }),
+    http.get(`${repo}/pulls/84`, () =>
+      failPr84Snapshot
+        ? new HttpResponse(null, { status: 503 })
+        : HttpResponse.json({
+            number: 84,
+            state: "open",
+            draft: false,
+            merged: false,
+            user: { id: 184 },
+            base: { ref: "master", repo: { id: 99 } },
+            head: { sha: sha("8") },
+          }),
+    ),
+    http.get(strictRepo, () =>
+      HttpResponse.json({
+        id: 100,
+        full_name: "example/strict-packages",
+        default_branch: "master",
+      }),
+    ),
+    http.get(`${strictRepo}/pulls/85`, () =>
+      HttpResponse.json({
+        number: 85,
+        state: "open",
+        draft: false,
+        merged: false,
+        user: { id: 185 },
+        base: { ref: "master", repo: { id: 100 } },
+        head: { sha: sha("9"), repo: { id: 100 } },
+      }),
+    ),
+    http.get(`${strictRepo}/git/ref/heads/master`, () =>
+      HttpResponse.json({ object: { sha: sha("a") } }),
+    ),
+    http.get(`${strictRepo}/git/ref/pull/85/merge`, () => new HttpResponse(null, { status: 404 })),
+    http.get(`${strictRepo}/git/commits/${sha("9")}`, () =>
+      HttpResponse.json({ sha: sha("9"), tree: { sha: sha("b") } }),
+    ),
+    http.get(`${strictRepo}/compare/:range`, () => HttpResponse.json({ status: "ahead" })),
+    http.get(`${strictRepo}/commits/:head/check-runs`, () => HttpResponse.json({ check_runs: [] })),
+    http.post(`${strictRepo}/check-runs`, () => HttpResponse.json({ id: 985 }, { status: 201 })),
+    http.patch(`${strictRepo}/check-runs/:id`, ({ params }) =>
+      HttpResponse.json({ id: Number(params.id) }),
+    ),
+  )
+
+  try {
+    // Seed PR 84 with refresh = 1 failing with 503, and PR 85 on strict-packages (repo 100)
+    snapshots.set(84, { author: 184, head: sha("8") })
+    failPr84Snapshot = false
+    await intake(holQueue, 84)
+    failPr84Snapshot = true
+    await runInDurableObject(holQueue, (_instance, state) => {
+      state.storage.sql.exec("UPDATE queue SET refresh = 1 WHERE repo = 99 AND pr = 84")
+    })
+    expect(
+      (
+        await holQueue.fetch("https://example.test/intake", {
+          method: "POST",
+          body: JSON.stringify({ repo: 100, pr: 85 }),
+        })
+      ).status,
+    ).toBe(202)
+    const beforeJobs = jobs.length
+    await alarms(10, holQueue)
+    const dispatchedPrs = jobs.slice(beforeJobs).map((job) => job.candidate.pr)
+    expect(dispatchedPrs).toContain(85)
+    // Verify PR 83's permanent 404 superseded check was dropped rather than blocking the queue
+    const pr83Raw = await runInDurableObject(holQueue, (_instance, state) =>
+      state.storage.sql
+        .exec<{ entry: string }>("SELECT entry FROM queue WHERE repo = 99 AND pr = 83")
+        .toArray(),
+    )
+    const entrySchema = z.object({ superseded: z.unknown().optional() })
+    const pr83Parsed = entrySchema.parse(JSON.parse(pr83Raw[0]?.entry ?? "{}"))
+    expect(pr83Parsed.superseded).toBeUndefined()
+  } finally {
+    failPr83Check = false
+    failPr84Snapshot = false
+  }
+
+  // 4. Rate-limited workflow dispatch (403 with retry-after) retries instead of permanently failing
+  const rateQueue = config.QUEUE.getByName("rate-limit-retry")
+  snapshots.set(86, { author: 186, head: sha("6") })
+  let rateLimitNextDispatch = true
+  network.use(
+    http.post(`${actions}/workflows/merge-policy.yml/dispatches`, () => {
+      if (!rateLimitNextDispatch) return undefined
+      rateLimitNextDispatch = false
+      return new HttpResponse(null, {
+        status: 403,
+        headers: { "retry-after": "1" },
+      })
+    }),
+  )
+  await intake(rateQueue, 86)
+  await alarms(5, rateQueue)
+  expect((await entries(rateQueue)).find((row) => row.pr === 86)?.phase).toBe("running")
+  await runInDurableObject(rateQueue, (_instance, state) => {
+    state.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(entry, '$.active.poll', 0) WHERE pr = 86",
+    )
+  })
+  await alarms(3, rateQueue)
+  expect(jobs.at(-1)?.candidate.pr).toBe(86)
+
+  // 5. Three rapid head updates without intervening ticks fail all superseded checks
+  const multiHeadQueue = config.QUEUE.getByName("multi-superseded")
+  const headA = `a${"1".repeat(39)}`
+  const headB = `b${"1".repeat(39)}`
+  const headC = `c${"1".repeat(39)}`
+  snapshots.set(87, { author: 187, head: headA })
+  await intake(multiHeadQueue, 87)
+  await alarms(2, multiHeadQueue)
+  expect(checks.some((entry) => entry.head_sha === headA && entry.status === "queued")).toBe(true)
+
+  snapshots.set(87, { author: 187, head: headB })
+  await intake(multiHeadQueue, 87)
+  // Simulate headB already carrying a checkId before another head update occurs prior to superseded draining
+  const headBCheck = checks.length + 50
+  checks.push({
+    id: headBCheck,
+    name: "vug/merge-policy",
+    head_sha: headB,
+    external_id: "99:87",
+    status: "queued",
+    output: { summary: "Waiting" },
+  })
+  await runInDurableObject(multiHeadQueue, (_instance, state) => {
+    state.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(entry, '$.checkId', ?) WHERE pr = 87",
+      headBCheck,
+    )
+  })
+  snapshots.set(87, { author: 187, head: headC })
+  await intake(multiHeadQueue, 87)
+  await alarms(6, multiHeadQueue)
+  expect(
+    checks.some(
+      (entry) =>
+        entry.head_sha === headA &&
+        entry.output.summary === "A newer candidate replaced this result.",
+    ),
+  ).toBe(true)
+  expect(
+    checks.some(
+      (entry) =>
+        entry.head_sha === headB &&
+        entry.output.summary === "A newer candidate replaced this result.",
+    ),
+  ).toBe(true)
+
+  // Verify legacy single-object superseded format remains readable
+  const headLegacy = `e${"1".repeat(39)}`
+  const legacyCheck = checks.length + 50
+  checks.push({
+    id: legacyCheck,
+    name: "vug/merge-policy",
+    head_sha: headLegacy,
+    external_id: "99:87",
+    status: "queued",
+    output: { summary: "Waiting" },
+  })
+  await runInDurableObject(multiHeadQueue, (_instance, state) => {
+    state.storage.sql.exec(
+      "UPDATE queue SET entry = json_set(entry, '$.superseded', json(?)) WHERE pr = 87",
+      JSON.stringify({ head: headLegacy, checkId: legacyCheck }),
+    )
+  })
+  await alarms(2, multiHeadQueue)
+  expect(checks.findLast((entry) => entry.id === legacyCheck)?.output.summary).toBe(
+    "A newer candidate replaced this result.",
+  )
+
+  // 6. Multi-author round-robin fairness (author B gets next slot over author A's second waiting PR)
+  const fairQueue = config.QUEUE.getByName("fair-scheduling")
+  const completeOnQueue = async (queue: ReturnType<typeof stub>, decision: Decision) => {
+    const runNumber = jobs.length
+    const job = jobs[runNumber - 1]
+    if (!job) throw new Error("Missing dispatched job")
+    expect(
+      (
+        await queue.fetch("https://example.test/result", {
+          method: "POST",
+          body: JSON.stringify({
+            run: runNumber,
+            report: { candidate: job.candidate, decision },
+          }),
+        })
+      ).status,
+    ).toBe(204)
+    job.status = "completed"
+    job.conclusion = "success"
+  }
+  snapshots.set(91, { author: 291, head: sha("1") })
+  snapshots.set(92, { author: 291, head: sha("2") })
+  snapshots.set(93, { author: 292, head: sha("3") })
+  await intake(fairQueue, 91)
+  await intake(fairQueue, 92)
+  await intake(fairQueue, 93)
+  await alarms(10, fairQueue)
+  expect(jobs.at(-1)?.candidate.pr).toBe(91)
+  await completeOnQueue(fairQueue, "auto_merge")
+  await alarms(10, fairQueue)
+  // Author 291 was just served, so Author 292 (PR 93) must be promoted before Author 291's PR 92
+  expect(jobs.at(-1)?.candidate.pr).toBe(93)
+  await completeOnQueue(fairQueue, "auto_merge")
+  await alarms(10, fairQueue)
+  expect(jobs.at(-1)?.candidate.pr).toBe(92)
+}, 45_000)
