@@ -552,37 +552,34 @@ it("only squashes a matching candidate with the inspection App's successful chec
   const { candidate } = await github.snapshot(inspection, 9)
   if (!candidate) throw new Error("Missing fixture candidate")
 
-  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
+  const attemptSquash = async (targetArg: typeof merger, candidateArg: typeof candidate) => {
+    if (!(await github.readyToMerge(inspection, targetArg, candidateArg, 123, 124))) return false
+    const mergedSha = await github.mergeCandidate(targetArg, candidateArg)
+    await github.verifyMergedCommit(targetArg, candidateArg, mergedSha)
+    return true
+  }
+
+  expect(await attemptSquash(merger, candidate)).toBe(false)
   appId = 11
-  expect(
-    await github.squash(inspection, merger, { ...candidate, base_sha: sha("d") }, 123, 124),
-  ).toBe(false)
-  expect(
-    await github.squash(inspection, merger, { ...candidate, tree_oid: sha("d") }, 123, 124),
-  ).toBe(false)
+  expect(await attemptSquash(merger, { ...candidate, base_sha: sha("d") })).toBe(false)
+  expect(await attemptSquash(merger, { ...candidate, tree_oid: sha("d") })).toBe(false)
   verifiedHeadSha = testMergeSha
-  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
+  expect(await attemptSquash(merger, candidate)).toBe(false)
   verifiedHeadSha = sha("9")
   snapshots.set(9, { author: 100, head: sha("8") })
-  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(false)
+  expect(await attemptSquash(merger, candidate)).toBe(false)
   expect(merges).toBe(0)
   snapshots.set(9, { author: 100, head: sha("9") })
-  expect(await github.squash(inspection, merger, candidate, 123, 124)).toBe(true)
+  expect(await attemptSquash(merger, candidate)).toBe(true)
   expect(merges).toBe(1)
-  expect(await github.squash(inspection, { ...merger, branch: "other" }, candidate, 123, 124)).toBe(
-    false,
-  )
+  expect(await attemptSquash({ ...merger, branch: "other" }, candidate)).toBe(false)
   expect(merges).toBe(1)
 
   mergedTreeSha = sha("d")
-  await expect(github.squash(inspection, merger, candidate, 123, 124)).rejects.toThrow(
-    MergeMismatchError,
-  )
+  await expect(attemptSquash(merger, candidate)).rejects.toThrow(MergeMismatchError)
   mergedTreeSha = sha("b")
   mergedParentSha = sha("d")
-  await expect(github.squash(inspection, merger, candidate, 123, 124)).rejects.toThrow(
-    MergeMismatchError,
-  )
+  await expect(attemptSquash(merger, candidate)).rejects.toThrow(MergeMismatchError)
 
   const review = {
     id: 1,
@@ -592,10 +589,15 @@ it("only squashes a matching candidate with the inspection App's successful chec
   }
   const reviews = [review]
   let permission = "admin"
+  let roleName: string | undefined
   network.use(
     http.get(`${repo}/pulls/9/reviews`, () => HttpResponse.json(reviews)),
     http.get(`${repo}/collaborators/maintainer/permission`, () =>
-      HttpResponse.json({ permission, user: { id: 101 } }),
+      HttpResponse.json({
+        permission,
+        ...(roleName ? { role_name: roleName } : {}),
+        user: { id: 101 },
+      }),
     ),
   )
   expect(await github.approved(merger, candidate, 100)).toBe(false)
@@ -620,8 +622,10 @@ it("only squashes a matching candidate with the inspection App's successful chec
   expect(await approverGithub.approved(merger, candidate, 100)).toBe(true)
   expect(await withApprovers("[102]").approved(merger, candidate, 100)).toBe(false)
   expect(await withApprovers(undefined).approved(merger, candidate, 100)).toBe(false)
-  permission = "maintain"
+  permission = "read"
+  roleName = "maintain"
   expect(await approverGithub.approved(merger, candidate, 100)).toBe(true)
+  roleName = undefined
   for (const denied of ["read", "none"]) {
     permission = denied
     expect(await approverGithub.approved(merger, candidate, 100)).toBe(false)
@@ -640,6 +644,163 @@ it("only squashes a matching candidate with the inspection App's successful chec
   permission = "admin"
   expect(await github.approved(merger, candidate, 100)).toBe(false)
   expect(await approverGithub.approved(merger, candidate, 100)).toBe(false)
+
+  // Bound permission lookups to <= 10 even with 30 approvals, prioritizing APPROVER_USER_IDS
+  let permissionCalls = 0
+  network.use(
+    http.get(`${repo}/pulls/9/reviews`, ({ request }) => {
+      const page = Number(new URL(request.url).searchParams.get("page") ?? "1")
+      if (page > 1) return HttpResponse.json([])
+      return HttpResponse.json(
+        Array.from({ length: 30 }, (_, index) => ({
+          id: index + 10,
+          state: "APPROVED",
+          commit_id: sha("9"),
+          user: { id: 1000 + index, login: `reviewer-${index}` },
+        })),
+      )
+    }),
+    http.get(`${repo}/collaborators/:login/permission`, ({ params }) => {
+      permissionCalls++
+      const index = Number(String(params.login).replace("reviewer-", ""))
+      return HttpResponse.json({
+        permission: index === 29 ? "write" : "read",
+        role_name: index === 29 ? "maintain" : "read",
+        user: { id: 1000 + index },
+      })
+    }),
+  )
+  expect(await withApprovers("[1029]").approved(merger, candidate, 100)).toBe(true)
+  expect(permissionCalls).toBe(1)
+
+  permissionCalls = 0
+  expect(await github.approved(merger, candidate, 100)).toBe(false)
+  expect(permissionCalls).toBe(10)
+
+  // 500 COMMENTED reviews followed by a 501st APPROVED review on page 6 (and Link rel="last" jump for >10 pages)
+  network.use(
+    http.get(`${repo}/pulls/9/reviews`, ({ request }) => {
+      const page = Number(new URL(request.url).searchParams.get("page") ?? "1")
+      if (page <= 11) {
+        return HttpResponse.json(
+          Array.from({ length: 100 }, (_, index) => ({
+            id: (page - 1) * 100 + index + 1,
+            state: "COMMENTED",
+            commit_id: sha("9"),
+            user: { id: 2000 + index, login: `commenter-${index}` },
+          })),
+          {
+            headers:
+              page === 1
+                ? {
+                    link: `<${repo}/pulls/9/reviews?per_page=100&page=2>; rel="next", <${repo}/pulls/9/reviews?per_page=100&page=12>; rel="last"`,
+                  }
+                : undefined,
+          },
+        )
+      }
+      return HttpResponse.json([
+        {
+          id: 1201,
+          state: "APPROVED",
+          commit_id: sha("9"),
+          user: { id: 101, login: "maintainer" },
+        },
+      ])
+    }),
+    http.get(`${repo}/collaborators/maintainer/permission`, () =>
+      HttpResponse.json({ permission: "admin", user: { id: 101 } }),
+    ),
+  )
+  expect(await github.approved(merger, candidate, 100)).toBe(true)
+
+  // check() updates knownId directly via PATCH without listing check-runs, and paginates when knownId is absent
+  let listCalls = 0
+  let patchCalls = 0
+  let interceptCheck777 = true
+  try {
+    network.use(
+      http.get(`${repo}/commits/${sha("9")}/check-runs`, ({ request }) => {
+        if (!interceptCheck777) return undefined
+        listCalls++
+        const page = Number(new URL(request.url).searchParams.get("page") ?? "1")
+        if (page === 1) {
+          return HttpResponse.json({
+            check_runs: Array.from({ length: 100 }, (_, index) => ({
+              id: index + 1,
+              external_id: "99:999",
+              status: "completed",
+            })),
+          })
+        }
+        return HttpResponse.json({
+          check_runs: [{ id: 777, external_id: "99:9", status: "in_progress" }],
+        })
+      }),
+      http.patch(`${repo}/check-runs/777`, async ({ request }) => {
+        if (!interceptCheck777) return undefined
+        await request.body?.cancel()
+        patchCalls++
+        return HttpResponse.json({ id: 777 })
+      }),
+    )
+    expect(
+      await github.check(
+        inspection,
+        9,
+        sha("9"),
+        { status: "completed", success: true, summary: "Completed directly" },
+        777,
+      ),
+    ).toBe(777)
+    expect(listCalls).toBe(0)
+    expect(patchCalls).toBe(1)
+
+    expect(
+      await github.check(inspection, 9, sha("9"), {
+        status: "in_progress",
+        summary: "Found on page 2",
+      }),
+    ).toBe(777)
+    expect(listCalls).toBe(2)
+    expect(patchCalls).toBe(2)
+  } finally {
+    interceptCheck777 = false
+  }
+
+  // mergeState() reaches a merged event on page 12 via Link rel="last"
+  network.use(
+    http.get(`${repo}/pulls/990`, () =>
+      HttpResponse.json({
+        number: 990,
+        state: "closed",
+        draft: false,
+        merged: true,
+        merge_commit_sha: null,
+        user: { id: 100 },
+        base: { ref: "master", repo: { id: 99 } },
+        head: { sha: sha("9") },
+      }),
+    ),
+    http.get(`${repo}/issues/990/events`, ({ request }) => {
+      const page = Number(new URL(request.url).searchParams.get("page") ?? "1")
+      if (page < 12) {
+        return HttpResponse.json(
+          Array.from({ length: 100 }, () => ({ event: "labeled", commit_id: null })),
+          {
+            headers:
+              page === 1
+                ? {
+                    link: `<${repo}/issues/990/events?per_page=100&page=12>; rel="last"`,
+                  }
+                : undefined,
+          },
+        )
+      }
+      return HttpResponse.json([{ event: "merged", commit_id: sha("c") }])
+    }),
+  )
+  expect(await github.mergeState(merger, 990)).toEqual({ merged: true, sha: sha("c") })
 })
 
 it("passes the four strict-branch-protection gate tests end-to-end", async () => {

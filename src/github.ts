@@ -73,12 +73,38 @@ export class UnverifiedMergeError extends Error {
   }
 }
 
+function lastPageFromLink(linkHeader: string | null) {
+  if (!linkHeader) return undefined
+  for (const part of linkHeader.split(",")) {
+    if (!/;\s*rel="last"/i.test(part)) continue
+    const urlMatch = part.match(/<([^>]+)>/)
+    if (!urlMatch?.[1]) continue
+    try {
+      const page = new URL(urlMatch[1]).searchParams.get("page")
+      if (page && /^[1-9][0-9]*$/.test(page)) return Number(page)
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+const MAX_PERMISSION_LOOKUPS = 10
+const MAX_REVIEW_PAGES = 10
+const MAX_EVENT_PAGES = 10
+const MAX_CHECK_PAGES = 5
+
 export class GitHub {
   private readonly installations = new Map<string, { token: string; expires: number }>()
 
   constructor(private readonly env: Env) {}
 
-  private async request(path: string, token: string, method = "GET", input?: unknown) {
+  private async requestWithHeaders(
+    path: string,
+    token: string,
+    method = "GET",
+    input?: unknown,
+  ): Promise<{ data: unknown; headers: Headers }> {
     const response = await fetch(api + path, {
       method,
       redirect: "manual",
@@ -112,7 +138,14 @@ export class GitHub {
       await response.body?.cancel()
       throw new GithubError(response.status, method, path, retryAfter, rateLimited)
     }
-    return response.status === 204 || response.status === 202 ? undefined : response.json()
+    const data =
+      response.status === 204 || response.status === 202 ? undefined : await response.json()
+    return { data, headers: response.headers }
+  }
+
+  private async request(path: string, token: string, method = "GET", input?: unknown) {
+    const { data } = await this.requestWithHeaders(path, token, method, input)
+    return data
   }
 
   private async installation(target: Target, merge = false) {
@@ -239,13 +272,7 @@ export class GitHub {
       }),
     )
     const latest = new Map<number, z.infer<typeof reviewSchema>[number]>()
-    for (let page = 1; page <= 5; page++) {
-      const reviews = reviewSchema.parse(
-        await this.request(
-          `${root}/pulls/${candidate.pr}/reviews?per_page=100&page=${page}`,
-          token,
-        ),
-      )
+    const recordReviews = (reviews: z.infer<typeof reviewSchema>) => {
       for (const review of reviews) {
         if (
           review.user &&
@@ -255,27 +282,83 @@ export class GitHub {
           latest.set(review.user.id, review)
         }
       }
-      if (reviews.length === 100) continue
-      for (const review of latest.values()) {
-        if (review.state !== "APPROVED" || review.commit_id !== candidate.head_sha || !review.user)
-          continue
-        const result = z
-          .object({ permission: z.string(), user: z.object({ id }) })
-          .parse(
-            await this.request(
-              `${root}/collaborators/${encodeURIComponent(review.user.login)}/permission`,
-              token,
-            ),
-          )
-        if (
-          result.user.id === review.user.id &&
-          (result.permission === "admin" ||
-            (approvers.has(review.user.id) &&
-              ["admin", "maintain", "write"].includes(result.permission)))
+    }
+
+    const firstPage = await this.requestWithHeaders(
+      `${root}/pulls/${candidate.pr}/reviews?per_page=100&page=1`,
+      token,
+    )
+    const firstReviews = reviewSchema.parse(firstPage.data)
+    let reachedEnd = firstReviews.length < 100
+    const lastPage = lastPageFromLink(firstPage.headers.get("link"))
+
+    if (!reachedEnd && lastPage !== undefined && lastPage > MAX_REVIEW_PAGES) {
+      const startPage = Math.max(2, lastPage - (MAX_REVIEW_PAGES - 2))
+      recordReviews(firstReviews)
+      for (let page = startPage; page <= lastPage; page++) {
+        const reviews = reviewSchema.parse(
+          await this.request(
+            `${root}/pulls/${candidate.pr}/reviews?per_page=100&page=${page}`,
+            token,
+          ),
         )
-          return true
+        recordReviews(reviews)
       }
-      return false
+      reachedEnd = true
+    } else {
+      recordReviews(firstReviews)
+      for (let page = 2; !reachedEnd && page <= MAX_REVIEW_PAGES; page++) {
+        const reviews = reviewSchema.parse(
+          await this.request(
+            `${root}/pulls/${candidate.pr}/reviews?per_page=100&page=${page}`,
+            token,
+          ),
+        )
+        recordReviews(reviews)
+        if (reviews.length < 100) reachedEnd = true
+      }
+    }
+    if (!reachedEnd) return false
+
+    const candidates = [...latest.values()]
+      .filter(
+        (
+          review,
+        ): review is z.infer<typeof reviewSchema>[number] & {
+          user: { id: number; login: string }
+        } =>
+          review.state === "APPROVED" &&
+          review.commit_id === candidate.head_sha &&
+          review.user !== null,
+      )
+      .toSorted((left, right) => {
+        const leftApprover = approvers.has(left.user.id) ? 0 : 1
+        const rightApprover = approvers.has(right.user.id) ? 0 : 1
+        return leftApprover - rightApprover || right.id - left.id
+      })
+      .slice(0, MAX_PERMISSION_LOOKUPS)
+
+    const permissionSchema = z.object({
+      permission: z.string(),
+      role_name: z.string().optional(),
+      user: z.object({ id }),
+    })
+    for (const review of candidates) {
+      const result = permissionSchema.parse(
+        await this.request(
+          `${root}/collaborators/${encodeURIComponent(review.user.login)}/permission`,
+          token,
+        ),
+      )
+      const isAdmin = result.permission === "admin" || result.role_name === "admin"
+      const isConfiguredApprover =
+        approvers.has(review.user.id) &&
+        (isAdmin ||
+          result.role_name === "maintain" ||
+          ["maintain", "write"].includes(result.permission))
+      if (result.user.id === review.user.id && (isAdmin || isConfiguredApprover)) {
+        return true
+      }
     }
     return false
   }
@@ -421,13 +504,40 @@ export class GitHub {
     if (!pull.merged) return { merged: false, open: pull.state === "open" } as const
     if (pull.merge_commit_sha) return { merged: true, sha: pull.merge_commit_sha } as const
     const eventSchema = z.array(z.object({ event: z.string(), commit_id: oid.nullable() }))
-    for (let page = 1; page <= 10; page++) {
-      const events = eventSchema.parse(
-        await this.request(`${root}/issues/${pr}/events?per_page=100&page=${page}`, token),
+    const first = await this.requestWithHeaders(
+      `${root}/issues/${pr}/events?per_page=100&page=1`,
+      token,
+    )
+    const firstEvents = eventSchema.parse(first.data)
+    const lastPage = lastPageFromLink(first.headers.get("link"))
+    if (lastPage !== undefined && lastPage > 1) {
+      const minPage = Math.max(2, lastPage - (MAX_EVENT_PAGES - 2))
+      for (let page = lastPage; page >= minPage; page--) {
+        const events = eventSchema.parse(
+          await this.request(`${root}/issues/${pr}/events?per_page=100&page=${page}`, token),
+        )
+        const merged = events.findLast((event) => event.event === "merged" && event.commit_id)
+        if (merged?.commit_id) return { merged: true, sha: merged.commit_id } as const
+      }
+      const firstMerged = firstEvents.findLast(
+        (event) => event.event === "merged" && event.commit_id,
       )
-      const merged = events.findLast((event) => event.event === "merged" && event.commit_id)
-      if (merged?.commit_id) return { merged: true, sha: merged.commit_id } as const
-      if (events.length < 100) break
+      if (firstMerged?.commit_id) return { merged: true, sha: firstMerged.commit_id } as const
+    } else {
+      const firstMerged = firstEvents.findLast(
+        (event) => event.event === "merged" && event.commit_id,
+      )
+      if (firstMerged?.commit_id) return { merged: true, sha: firstMerged.commit_id } as const
+      if (firstEvents.length === 100) {
+        for (let page = 2; page <= MAX_EVENT_PAGES; page++) {
+          const events = eventSchema.parse(
+            await this.request(`${root}/issues/${pr}/events?per_page=100&page=${page}`, token),
+          )
+          const merged = events.findLast((event) => event.event === "merged" && event.commit_id)
+          if (merged?.commit_id) return { merged: true, sha: merged.commit_id } as const
+          if (events.length < 100) break
+        }
+      }
     }
     throw new UnverifiedMergeError(`pull request ${pr} is merged but its merge commit is unknown`)
   }
@@ -450,19 +560,6 @@ export class GitHub {
         `expected tree ${candidate.tree_oid} and parent ${candidate.base_sha}, got tree ${commit.tree.sha} and parents ${commit.parents.map((parent) => parent.sha).join(",")}`,
       )
     }
-  }
-
-  async squash(
-    inspection: Target,
-    target: Target & { branch: string },
-    candidate: Candidate,
-    checkId: number,
-    verifiedCheckId: number,
-  ) {
-    if (!(await this.readyToMerge(inspection, target, candidate, checkId, verifiedCheckId)))
-      return false
-    await this.verifyMergedCommit(target, candidate, await this.mergeCandidate(target, candidate))
-    return true
   }
 
   async managedRun(path: string, method = "GET", input?: unknown) {
@@ -517,27 +614,38 @@ export class GitHub {
         ...(notice.text ? { text: notice.text } : {}),
       },
     }
-    if (knownId === undefined || notice.status !== "completed") {
-      const runs = z
-        .object({
-          check_runs: z.array(
-            z.object({ id, external_id: z.string().nullable(), status: z.string() }),
-          ),
-        })
-        .parse(
-          await this.request(
-            `${root}/commits/${head}/check-runs?check_name=${encodeURIComponent(checkName)}&app_id=${encodeURIComponent(this.env.GITHUB_APP_ID)}&filter=all&per_page=100`,
-            token,
-          ),
-        )
-      knownId = runs.check_runs
-        .filter(
-          (run) =>
-            run.external_id === external_id &&
-            (notice.status === "completed" || run.status !== "completed"),
-        )
-        .reduce<number | undefined>((latest, run) => Math.max(latest ?? 0, run.id), undefined)
+    if (knownId !== undefined && notice.status === "completed") {
+      try {
+        return z
+          .object({ id })
+          .parse(await this.request(`${root}/check-runs/${knownId}`, token, "PATCH", body)).id
+      } catch (error) {
+        if (!(error instanceof GithubError) || error.status !== 404) throw error
+        knownId = undefined
+      }
     }
+    const runsSchema = z.object({
+      check_runs: z.array(z.object({ id, external_id: z.string().nullable(), status: z.string() })),
+    })
+    let matchedId: number | undefined
+    for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
+      const runs = runsSchema.parse(
+        await this.request(
+          `${root}/commits/${head}/check-runs?check_name=${encodeURIComponent(checkName)}&app_id=${encodeURIComponent(this.env.GITHUB_APP_ID)}&filter=all&per_page=100&page=${page}`,
+          token,
+        ),
+      )
+      for (const run of runs.check_runs) {
+        if (
+          run.external_id === external_id &&
+          (notice.status === "completed" || run.status !== "completed")
+        ) {
+          matchedId = Math.max(matchedId ?? 0, run.id)
+        }
+      }
+      if (runs.check_runs.length < 100) break
+    }
+    knownId = matchedId
     if (knownId === undefined) {
       return z
         .object({ id })
