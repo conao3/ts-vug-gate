@@ -89,6 +89,11 @@ function lastPageFromLink(linkHeader: string | null) {
   return undefined
 }
 
+function hasNextPageLink(linkHeader: string | null) {
+  if (!linkHeader) return false
+  return linkHeader.split(",").some((part) => /;\s*rel="next"/i.test(part))
+}
+
 const MAX_PERMISSION_LOOKUPS = 10
 const MAX_REVIEW_PAGES = 10
 const MAX_EVENT_PAGES = 10
@@ -293,18 +298,18 @@ export class GitHub {
     const lastPage = lastPageFromLink(firstPage.headers.get("link"))
 
     if (!reachedEnd && lastPage !== undefined && lastPage > MAX_REVIEW_PAGES) {
-      const startPage = Math.max(2, lastPage - (MAX_REVIEW_PAGES - 2))
-      recordReviews(firstReviews)
+      const startPage = Math.max(2, lastPage - (MAX_REVIEW_PAGES - 1))
       for (let page = startPage; page <= lastPage; page++) {
-        const reviews = reviewSchema.parse(
-          await this.request(
-            `${root}/pulls/${candidate.pr}/reviews?per_page=100&page=${page}`,
-            token,
-          ),
+        const current = await this.requestWithHeaders(
+          `${root}/pulls/${candidate.pr}/reviews?per_page=100&page=${page}`,
+          token,
         )
+        const reviews = reviewSchema.parse(current.data)
         recordReviews(reviews)
+        if (page === lastPage) {
+          reachedEnd = !hasNextPageLink(current.headers.get("link"))
+        }
       }
-      reachedEnd = true
     } else {
       recordReviews(firstReviews)
       for (let page = 2; !reachedEnd && page <= MAX_REVIEW_PAGES; page++) {

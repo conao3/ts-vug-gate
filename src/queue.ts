@@ -338,6 +338,7 @@ export class MergeQueue extends DurableObject<Env> {
   }
 
   private garbageCollect(entries: Entry[], now: number) {
+    let deleted = false
     for (const entry of entries) {
       const updatedAt = entry.updatedAt ?? entry.queued
       if (
@@ -354,8 +355,10 @@ export class MergeQueue extends DurableObject<Env> {
           entry.target.repo_id,
           entry.pr,
         )
+        deleted = true
       }
     }
+    return deleted
   }
 
   private limit(key: QueueLimitKey) {
@@ -572,7 +575,17 @@ export class MergeQueue extends DurableObject<Env> {
         this.finish(entry)
         return
       }
-      const latest = await this.github.snapshot(entry.target, entry.pr)
+      let latest: Snapshot
+      try {
+        latest = await this.github.snapshot(entry.target, entry.pr)
+      } catch (error) {
+        if (isPermanentClientError(error)) {
+          this.quarantine(entry, "active", error)
+          return
+        }
+        this.backoffEntry(entry, "active", error)
+        return
+      }
       if (!sameSnapshot(entry, latest)) {
         this.replace(entry.target, entry.pr, latest)
         return
@@ -588,6 +601,8 @@ export class MergeQueue extends DurableObject<Env> {
       const attemptedEntry: Entry = {
         ...entry,
         active: attemptedActive,
+        failures: undefined,
+        retryAt: undefined,
         updatedAt: Date.now(),
       }
       this.save(attemptedEntry)
@@ -680,7 +695,16 @@ export class MergeQueue extends DurableObject<Env> {
       }
       return
     }
-    const latest = await this.github.snapshot(entry.target, entry.pr)
+    let latest: Snapshot
+    try {
+      latest = await this.github.snapshot(entry.target, entry.pr)
+    } catch (error) {
+      if (isPermanentClientError(error)) {
+        this.quarantine(updatedEntry, "active", error)
+        return
+      }
+      throw error
+    }
     if (!sameSnapshot(entry, latest)) this.replace(entry.target, entry.pr, latest)
     const current = this.entries().find(
       (row) => row.target.repo_id === entry.target.repo_id && row.pr === entry.pr,
@@ -844,8 +868,9 @@ export class MergeQueue extends DurableObject<Env> {
     if (attempt) return this.resolveAttempt(attempt)
     const now = Date.now()
     let entries = this.entries()
-    this.garbageCollect(entries, now)
-    entries = this.entries()
+    if (this.garbageCollect(entries, now)) {
+      entries = this.entries()
+    }
 
     const refreshRows = this.ctx.storage.sql
       .exec<{ repo: number; pr: number }>(
@@ -1205,7 +1230,9 @@ export class MergeQueue extends DurableObject<Env> {
       return TICK
     }
 
-    const ready = entries.find((entry) => entry.active && entry.active.poll <= now)
+    const ready = entries.find(
+      (entry) => entry.active && entry.active.poll <= now && retryReady(entry, now),
+    )
     if (ready?.active) {
       await this.active(ready)
       return TICK

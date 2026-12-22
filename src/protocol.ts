@@ -197,12 +197,22 @@ export function parseEnv(env: Env) {
   if (!env.GITHUB_ACTIONS_TOKEN) {
     invalidBinding("GITHUB_ACTIONS_TOKEN", "expected a non-empty GitHub Actions token")
   }
-  if (env.MERGE_APP_ID !== undefined && !positiveIdString.safeParse(env.MERGE_APP_ID).success) {
-    invalidBinding("MERGE_APP_ID", "expected a positive numeric GitHub App ID")
-  }
   const mergeConfig = mergeInstallation(env)
-  if (mergeConfig && env.MERGE_APP_ID === env.GITHUB_APP_ID) {
-    invalidBinding("MERGE_APP_ID", "the inspection and merge Apps must have different identities")
+  if (mergeConfig) {
+    if (!positiveIdString.safeParse(env.MERGE_APP_ID).success) {
+      invalidBinding("MERGE_APP_ID", "expected a positive numeric GitHub App ID")
+    }
+    if (!env.MERGE_APP_PRIVATE_KEY) {
+      invalidBinding("MERGE_APP_PRIVATE_KEY", "expected a non-empty private key")
+    }
+    if (env.MERGE_APP_ID === env.GITHUB_APP_ID) {
+      invalidBinding("MERGE_APP_ID", "the inspection and merge Apps must have different identities")
+    }
+  } else if (
+    env.MERGE_APP_ID !== undefined &&
+    !positiveIdString.safeParse(env.MERGE_APP_ID).success
+  ) {
+    invalidBinding("MERGE_APP_ID", "expected a positive numeric GitHub App ID")
   }
   return {
     targets: targets(env),

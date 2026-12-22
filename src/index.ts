@@ -24,11 +24,17 @@ class BodyTooLargeError extends Error {
   }
 }
 
+class InvalidContentLengthError extends Error {
+  constructor() {
+    super("Invalid Content-Length header")
+  }
+}
+
 async function readBodyWithLimit(request: Request, maxBytes: number): Promise<ArrayBuffer> {
   const header = request.headers.get("content-length")
   if (header !== null) {
     if (!/^[0-9]+$/.test(header.trim())) {
-      throw new BodyTooLargeError(maxBytes)
+      throw new InvalidContentLengthError()
     }
     const declared = Number(header.trim())
     if (!Number.isSafeInteger(declared) || declared > maxBytes) {
@@ -121,6 +127,9 @@ export default {
       try {
         body = await readBodyWithLimit(request, MAX_WEBHOOK_BYTES)
       } catch (error) {
+        if (error instanceof InvalidContentLengthError) {
+          return new Response("Invalid Content-Length", { status: 400 })
+        }
         if (error instanceof BodyTooLargeError) {
           return new Response("Content Too Large", { status: 413 })
         }
@@ -174,6 +183,9 @@ export default {
     try {
       body = await readBodyWithLimit(request, MAX_RESULT_BYTES)
     } catch (error) {
+      if (error instanceof InvalidContentLengthError) {
+        return new Response("Invalid Content-Length", { status: 400 })
+      }
       if (error instanceof BodyTooLargeError) {
         return new Response("Content Too Large", { status: 413 })
       }

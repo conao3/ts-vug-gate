@@ -714,6 +714,73 @@ it("only squashes a matching candidate with the inspection App's successful chec
   )
   expect(await github.approved(merger, candidate, 100)).toBe(true)
 
+  // Fail closed when >10 review pages exist and an early page-1 approval is superseded on a skipped page
+  for (const overridingState of ["CHANGES_REQUESTED", "DISMISSED"] as const) {
+    network.use(
+      http.get(`${repo}/pulls/9/reviews`, ({ request }) => {
+        const page = Number(new URL(request.url).searchParams.get("page") ?? "1")
+        if (page === 1) {
+          return HttpResponse.json(
+            [
+              {
+                id: 1,
+                state: "APPROVED",
+                commit_id: sha("9"),
+                user: { id: 101, login: "maintainer" },
+              },
+              ...Array.from({ length: 99 }, (_, index) => ({
+                id: index + 2,
+                state: "COMMENTED",
+                commit_id: sha("9"),
+                user: { id: 3000 + index, login: `commenter-p1-${index}` },
+              })),
+            ],
+            {
+              headers: {
+                link: `<${repo}/pulls/9/reviews?per_page=100&page=2>; rel="next", <${repo}/pulls/9/reviews?per_page=100&page=12>; rel="last"`,
+              },
+            },
+          )
+        }
+        if (page === 2) {
+          return HttpResponse.json([
+            {
+              id: 101,
+              state: overridingState,
+              commit_id: sha("9"),
+              user: { id: 101, login: "maintainer" },
+            },
+            ...Array.from({ length: 99 }, (_, index) => ({
+              id: 102 + index,
+              state: "COMMENTED",
+              commit_id: sha("9"),
+              user: { id: 3100 + index, login: `commenter-p2-${index}` },
+            })),
+          ])
+        }
+        if (page <= 11) {
+          return HttpResponse.json(
+            Array.from({ length: 100 }, (_, index) => ({
+              id: (page - 1) * 100 + index + 1,
+              state: "COMMENTED",
+              commit_id: sha("9"),
+              user: { id: 3200 + index, login: `commenter-${page}-${index}` },
+            })),
+          )
+        }
+        return HttpResponse.json([
+          {
+            id: 1201,
+            state: "COMMENTED",
+            commit_id: sha("9"),
+            user: { id: 3999, login: "commenter-final" },
+          },
+        ])
+      }),
+    )
+    expect(await github.approved(merger, candidate, 100)).toBe(false)
+  }
+
   // check() updates knownId directly via PATCH without listing check-runs, and paginates when knownId is absent
   let listCalls = 0
   let patchCalls = 0
@@ -1668,6 +1735,26 @@ it("enforces path, method, body size, OIDC claim checks, binding validation, and
       await worker.fetch("https://example.test/webhook", {
         method: "POST",
         body: "x",
+        headers: { "content-length": "not-a-number" },
+      })
+    ).status,
+  ).toBe(400)
+
+  expect(
+    (
+      await worker.fetch("https://example.test/result", {
+        method: "POST",
+        body: "x",
+        headers: { "content-length": "not-a-number" },
+      })
+    ).status,
+  ).toBe(400)
+
+  expect(
+    (
+      await worker.fetch("https://example.test/webhook", {
+        method: "POST",
+        body: "x",
         headers: { "content-length": String(5 * 1024 * 1024 + 1) },
       })
     ).status,
@@ -1807,10 +1894,21 @@ it("enforces path, method, body size, OIDC claim checks, binding validation, and
     ["RUNNING_TOTAL", "NaN", "RUNNING_TOTAL"],
     ["GITHUB_APP_ID", "abc", "GITHUB_APP_ID"],
     ["MERGE_APP_ID", config.GITHUB_APP_ID, "MERGE_APP_ID"],
+    ["MERGE_APP_ID", "", "MERGE_APP_ID"],
+    ["MERGE_APP_PRIVATE_KEY", "", "MERGE_APP_PRIVATE_KEY"],
   ]
   for (const [key, value, expectedName] of invalidBindings) {
     expect(() => parseEnv({ ...config, [key]: value })).toThrow(expectedName)
   }
+  expect(() => parseEnv({ ...config, MERGE_APP_ID: undefined })).toThrow("MERGE_APP_ID")
+  expect(() =>
+    parseEnv({
+      ...config,
+      MERGE_INSTALLATION: undefined,
+      MERGE_APP_ID: undefined,
+      MERGE_APP_PRIVATE_KEY: undefined,
+    }),
+  ).not.toThrow()
 
   const alarmQueue = config.QUEUE.getByName("alarm-failure-log")
   snapshots.set(77, { author: 177, head: sha("7") })
@@ -2043,6 +2141,20 @@ it("isolates failing PR entries, retries rate-limited dispatches, queues multipl
     failPr83Check = false
     failPr84Snapshot = false
   }
+
+  // Pre-dispatch snapshot 404 quarantines the active entry and promotes the next waiting PR
+  const preDispatchQueue = config.QUEUE.getByName("pre-dispatch-quarantine")
+  snapshots.set(94, { author: 294, head: sha("4") })
+  snapshots.set(95, { author: 295, head: sha("5") })
+  await intake(preDispatchQueue, 94)
+  await intake(preDispatchQueue, 95)
+  // Delete PR 94 snapshot so pre-dispatch snapshot() returns 404 once promoted
+  await alarms(3, preDispatchQueue)
+  snapshots.delete(94)
+  const beforePreDispatchJobs = jobs.length
+  await alarms(8, preDispatchQueue)
+  expect((await entries(preDispatchQueue)).find((row) => row.pr === 94)?.phase).toBe("inactive")
+  expect(jobs.slice(beforePreDispatchJobs).map((job) => job.candidate.pr)).toContain(95)
 
   // 4. Rate-limited workflow dispatch (403 with retry-after) retries instead of permanently failing
   const rateQueue = config.QUEUE.getByName("rate-limit-retry")
