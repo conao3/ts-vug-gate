@@ -3,6 +3,9 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-23",
   "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+  },
   "durable_objects": {
     "bindings": [{ "name": "QUEUE", "class_name": "MergeQueue" }],
   },

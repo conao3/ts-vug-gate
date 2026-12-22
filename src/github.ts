@@ -1,7 +1,17 @@
 import { createPrivateKey } from "node:crypto"
 import { importPKCS8, SignJWT } from "jose"
 import * as z from "zod"
-import { approverUserIds, digest, id, oid, repoName, sameCandidate } from "./protocol.ts"
+import {
+  approverUserIds,
+  id,
+  managementRef,
+  managementRepo,
+  mergeInstallation,
+  oid,
+  policyDigest,
+  repoName,
+  sameCandidate,
+} from "./protocol.ts"
 import type { Candidate, Env, Target } from "./protocol.ts"
 
 export const workflow = "merge-policy.yml"
@@ -146,7 +156,7 @@ export class GitHub {
       mergeCommit: null as string | null,
       sameRepo: pull.head.repo ? pull.head.repo.id === repository.id : false,
     }
-    const policy_digest = digest.parse(this.env.POLICY_DIGEST)
+    const policy_digest = policyDigest(this.env)
     if (pull.state !== "open" || pull.draft || pull.base.ref !== repository.default_branch) {
       return { ...state, synced: false, candidate: null }
     }
@@ -190,12 +200,8 @@ export class GitHub {
   }
 
   mergeTarget(target: Target) {
-    if (!this.env.MERGE_INSTALLATION) return null
-    const config = z
-      .object({ repo_id: id, installation_id: id, branch: z.string().min(1) })
-      .strict()
-      .parse(JSON.parse(this.env.MERGE_INSTALLATION))
-    if (config.repo_id !== target.repo_id) return null
+    const config = mergeInstallation(this.env)
+    if (!config || config.repo_id !== target.repo_id) return null
     if (this.env.MERGE_APP_ID === this.env.GITHUB_APP_ID) {
       throw new Error("The inspection and merge Apps must have different identities")
     }
@@ -442,7 +448,7 @@ export class GitHub {
   }
 
   async managedRun(path: string, method = "GET", input?: unknown) {
-    const repo = repoName.parse(this.env.MANAGEMENT_REPO)
+    const repo = managementRepo(this.env)
     return this.request(
       `/repos/${repo}/actions/${path}`,
       this.env.GITHUB_ACTIONS_TOKEN,
@@ -453,7 +459,7 @@ export class GitHub {
 
   async dispatchPublish(target: Target, candidate: Candidate, sha: string) {
     await this.managedRun(`workflows/${publishWorkflow}/dispatches`, "POST", {
-      ref: this.env.MANAGEMENT_REF,
+      ref: managementRef(this.env),
       inputs: {
         publish: JSON.stringify({
           repo: target.repo,

@@ -1,18 +1,65 @@
 import { createRemoteJWKSet, jwtVerify } from "jose"
 import * as z from "zod"
 import { workflow } from "./github.ts"
-import { id, reportSchema } from "./protocol.ts"
+import { id, parseEnv, reportSchema } from "./protocol.ts"
 import type { Env } from "./protocol.ts"
 
 export { MergeQueue } from "./queue.ts"
 
 const encoder = new TextEncoder()
+const decoder = new TextDecoder()
 const issuer = "https://token.actions.githubusercontent.com"
 const keys = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks`))
+const MAX_WEBHOOK_BYTES = 5 * 1024 * 1024
+const MAX_RESULT_BYTES = 256 * 1024
 const envelope = z.object({
   repository: z.object({ id }),
   number: id.optional(),
 })
+
+class BodyTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Request body exceeds ${maxBytes} bytes`)
+  }
+}
+
+async function readBodyWithLimit(request: Request, maxBytes: number): Promise<ArrayBuffer> {
+  const header = request.headers.get("content-length")
+  if (header !== null) {
+    if (!/^[0-9]+$/.test(header.trim())) {
+      throw new BodyTooLargeError(maxBytes)
+    }
+    const declared = Number(header.trim())
+    if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+      throw new BodyTooLargeError(maxBytes)
+    }
+  }
+  if (!request.body) return new ArrayBuffer(0)
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel()
+        throw new BodyTooLargeError(maxBytes)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged.buffer
+}
 
 async function verifyWebhook(body: ArrayBuffer, signature: string | null, secret: string) {
   if (!secret || !signature || !/^sha256=[0-9a-f]{64}$/.test(signature)) return false
@@ -29,7 +76,7 @@ async function verifyWebhook(body: ArrayBuffer, signature: string | null, secret
   return crypto.subtle.verify("HMAC", key, digest, body)
 }
 
-async function workflowRun(authorization: string | null, env: Env) {
+async function workflowRun(authorization: string | null, config: ReturnType<typeof parseEnv>) {
   if (!authorization?.startsWith("Bearer ")) return null
   try {
     const { payload } = await jwtVerify(authorization.slice(7), keys, {
@@ -40,17 +87,17 @@ async function workflowRun(authorization: string | null, env: Env) {
       maxTokenAge: "10 minutes",
     })
     if (
-      payload.repository !== env.MANAGEMENT_REPO ||
-      payload.repository_id !== env.MANAGEMENT_REPOSITORY_ID ||
+      payload.repository !== config.managementRepo ||
+      payload.repository_id !== config.managementRepositoryId ||
       payload.workflow_ref !==
-        `${env.MANAGEMENT_REPO}/.github/workflows/${workflow}@refs/heads/${env.MANAGEMENT_REF}` ||
-      payload.workflow_sha !== env.MANAGEMENT_SHA ||
-      payload.sha !== env.MANAGEMENT_SHA ||
+        `${config.managementRepo}/.github/workflows/${workflow}@refs/heads/${config.managementRef}` ||
+      payload.workflow_sha !== config.managementSha ||
+      payload.sha !== config.managementSha ||
       payload.event_name !== "workflow_dispatch" ||
       payload.run_attempt !== "1" ||
       payload.runner_environment !== "github-hosted" ||
       typeof payload.run_id !== "string" ||
-      !/^[0-9]+$/.test(payload.run_id)
+      !/^[1-9][0-9]*$/.test(payload.run_id)
     )
       return null
     return id.parse(Number(payload.run_id))
@@ -62,10 +109,22 @@ async function workflowRun(authorization: string | null, env: Env) {
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname
+    if (path !== "/webhook" && path !== "/result") {
+      return new Response(null, { status: 404 })
+    }
     if (request.method !== "POST") return new Response(null, { status: 405 })
+    const config = parseEnv(env)
     const stub = env.QUEUE.getByName("merge-policy")
     if (path === "/webhook") {
-      const body = await request.arrayBuffer()
+      let body: ArrayBuffer
+      try {
+        body = await readBodyWithLimit(request, MAX_WEBHOOK_BYTES)
+      } catch (error) {
+        if (error instanceof BodyTooLargeError) {
+          return new Response("Content Too Large", { status: 413 })
+        }
+        throw error
+      }
       if (
         !(await verifyWebhook(
           body,
@@ -77,7 +136,13 @@ export default {
       }
       const kind = request.headers.get("x-github-event")
       if (kind !== "pull_request" && kind !== "push") return new Response(null, { status: 204 })
-      const parsed = envelope.safeParse(await new Response(body).json().catch(() => null))
+      let json: unknown = null
+      try {
+        json = JSON.parse(decoder.decode(body))
+      } catch {
+        json = null
+      }
+      const parsed = envelope.safeParse(json)
       if (!parsed.success || (kind === "pull_request" && !parsed.data.number)) {
         return new Response("Invalid event", { status: 400 })
       }
@@ -89,16 +154,28 @@ export default {
         }),
       })
     }
-    if (path === "/result") {
-      const run = await workflowRun(request.headers.get("authorization"), env)
-      if (run === null) return new Response("Invalid workflow identity", { status: 401 })
-      const report = reportSchema.safeParse(await request.json().catch(() => null))
-      if (!report.success) return new Response("Invalid result", { status: 400 })
-      return stub.fetch("https://queue.internal/result", {
-        method: "POST",
-        body: JSON.stringify({ run, report: report.data }),
-      })
+    let body: ArrayBuffer
+    try {
+      body = await readBodyWithLimit(request, MAX_RESULT_BYTES)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return new Response("Content Too Large", { status: 413 })
+      }
+      throw error
     }
-    return new Response(null, { status: 404 })
+    const run = await workflowRun(request.headers.get("authorization"), config)
+    if (run === null) return new Response("Invalid workflow identity", { status: 401 })
+    let json: unknown = null
+    try {
+      json = JSON.parse(decoder.decode(body))
+    } catch {
+      json = null
+    }
+    const report = reportSchema.safeParse(json)
+    if (!report.success) return new Response("Invalid result", { status: 400 })
+    return stub.fetch("https://queue.internal/result", {
+      method: "POST",
+      body: JSON.stringify({ run, report: report.data }),
+    })
   },
 } satisfies ExportedHandler<Env>

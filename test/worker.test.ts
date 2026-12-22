@@ -11,7 +11,7 @@ import { http, HttpResponse } from "msw"
 import { afterAll, beforeAll, expect, it } from "vitest"
 import { Buffer } from "node:buffer"
 import * as z from "zod"
-import { dispatchSchema } from "../src/protocol.ts"
+import { dispatchSchema, parseEnv } from "../src/protocol.ts"
 import type { Decision, Dispatch, Env } from "../src/protocol.ts"
 
 const network = setupNetwork()
@@ -1438,3 +1438,254 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   expect((await stateRows()).halted[0]?.value).toContain("could not be read after 5 attempts")
   expect(mergedPrs.map((row) => row.pr)).toEqual([10, 11, 12, 21, 22, 25, 26, 27, 14, 23, 15, 24])
 }, 60_000)
+
+it("enforces path, method, body size, OIDC claim checks, binding validation, and alarm failure logs", async () => {
+  expect((await worker.fetch("https://example.test/unknown")).status).toBe(404)
+  expect((await worker.fetch("https://example.test/unknown", { method: "POST" })).status).toBe(404)
+  expect((await worker.fetch("https://example.test/webhook")).status).toBe(405)
+  expect((await worker.fetch("https://example.test/result")).status).toBe(405)
+
+  const signWebhook = async (body: string) => {
+    const encoder = new TextEncoder()
+    const key = await crypto.subtle.importKey(
+      "raw",
+      encoder.encode(config.GITHUB_WEBHOOK_SECRET),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    )
+    const signature = Buffer.from(
+      await crypto.subtle.sign("HMAC", key, encoder.encode(body)),
+    ).toString("hex")
+    return `sha256=${signature}`
+  }
+
+  const ignoredPayload = JSON.stringify({ repository: { id: 99 } })
+  expect(
+    (
+      await worker.fetch("https://example.test/webhook", {
+        method: "POST",
+        body: ignoredPayload,
+        headers: {
+          "x-hub-signature-256": await signWebhook(ignoredPayload),
+          "x-github-event": "issues",
+        },
+      })
+    ).status,
+  ).toBe(204)
+
+  const malformedJson = "{invalid"
+  expect(
+    (
+      await worker.fetch("https://example.test/webhook", {
+        method: "POST",
+        body: malformedJson,
+        headers: {
+          "x-hub-signature-256": await signWebhook(malformedJson),
+          "x-github-event": "pull_request",
+        },
+      })
+    ).status,
+  ).toBe(400)
+
+  const missingPrPayload = JSON.stringify({ repository: { id: 99 } })
+  expect(
+    (
+      await worker.fetch("https://example.test/webhook", {
+        method: "POST",
+        body: missingPrPayload,
+        headers: {
+          "x-hub-signature-256": await signWebhook(missingPrPayload),
+          "x-github-event": "pull_request",
+        },
+      })
+    ).status,
+  ).toBe(400)
+
+  expect(
+    (
+      await worker.fetch("https://example.test/webhook", {
+        method: "POST",
+        body: "x",
+        headers: { "content-length": String(5 * 1024 * 1024 + 1) },
+      })
+    ).status,
+  ).toBe(413)
+
+  const streamedLargeWebhook = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const chunk = new Uint8Array(1024 * 1024 + 1)
+      for (let index = 0; index < 5; index++) controller.enqueue(chunk)
+      controller.close()
+    },
+  })
+  expect(
+    (
+      await worker.fetch("https://example.test/webhook", {
+        method: "POST",
+        body: streamedLargeWebhook,
+        duplex: "half",
+      } as RequestInit)
+    ).status,
+  ).toBe(413)
+
+  expect(
+    (
+      await worker.fetch("https://example.test/result", {
+        method: "POST",
+        body: "x",
+        headers: { "content-length": String(256 * 1024 + 1) },
+      })
+    ).status,
+  ).toBe(413)
+
+  const streamedLargeResult = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(256 * 1024 + 1))
+      controller.close()
+    },
+  })
+  expect(
+    (
+      await worker.fetch("https://example.test/result", {
+        method: "POST",
+        body: streamedLargeResult,
+        duplex: "half",
+      } as RequestInit)
+    ).status,
+  ).toBe(413)
+
+  const baseClaims = {
+    repository: config.MANAGEMENT_REPO,
+    repository_id: config.MANAGEMENT_REPOSITORY_ID,
+    sha: config.MANAGEMENT_SHA,
+    workflow_sha: config.MANAGEMENT_SHA,
+    workflow_ref: `${config.MANAGEMENT_REPO}/.github/workflows/merge-policy.yml@refs/heads/${config.MANAGEMENT_REF}`,
+    event_name: "workflow_dispatch",
+    run_id: "1",
+    run_attempt: "1",
+    runner_environment: "github-hosted",
+  }
+  const makeToken = async (
+    overrides: Record<string, unknown>,
+    options?: { issuer?: string; audience?: string; iatOffsetSec?: number; expOffsetSec?: number },
+  ) => {
+    const now = Math.floor(Date.now() / 1000)
+    const iat = now + (options?.iatOffsetSec ?? 0)
+    const exp = now + (options?.expOffsetSec ?? 300)
+    return new SignJWT({ ...baseClaims, ...overrides })
+      .setProtectedHeader({ alg: "RS256", kid: "test-jwk" })
+      .setIssuer(options?.issuer ?? "https://token.actions.githubusercontent.com")
+      .setAudience(options?.audience ?? "vug-gate-result")
+      .setIssuedAt(iat)
+      .setExpirationTime(exp)
+      .sign(signing.privateKey)
+  }
+
+  const validToken = await makeToken({})
+  expect(
+    (
+      await worker.fetch("https://example.test/result", {
+        method: "POST",
+        body: "{bad-json",
+        headers: { authorization: `Bearer ${validToken}` },
+      })
+    ).status,
+  ).toBe(400)
+
+  const invalidTokens = await Promise.all([
+    makeToken({}, { issuer: "https://evil.example.test" }),
+    makeToken({}, { audience: "wrong-audience" }),
+    makeToken({}, { iatOffsetSec: -660, expOffsetSec: 300 }),
+    makeToken({}, { iatOffsetSec: -120, expOffsetSec: -60 }),
+    makeToken({ repository: "example/other" }),
+    makeToken({ repository_id: "999" }),
+    makeToken({
+      workflow_ref: "example/gate/.github/workflows/other.yml@refs/heads/master",
+    }),
+    makeToken({ workflow_sha: sha("f") }),
+    makeToken({ sha: sha("f") }),
+    makeToken({ event_name: "pull_request" }),
+    makeToken({ run_attempt: "2" }),
+    makeToken({ runner_environment: "self-hosted" }),
+    makeToken({ run_id: "not-a-number" }),
+    makeToken({ run_id: "0" }),
+  ])
+  for (const token of invalidTokens) {
+    const response = await worker.fetch("https://example.test/result", {
+      method: "POST",
+      body: "{}",
+      headers: { authorization: `Bearer ${token}` },
+    })
+    expect(response.status).toBe(401)
+  }
+  expect(
+    (
+      await worker.fetch("https://example.test/result", {
+        method: "POST",
+        body: "{}",
+      })
+    ).status,
+  ).toBe(401)
+
+  expect(() => parseEnv(config)).not.toThrow()
+  const invalidBindings: [keyof Env, string, string][] = [
+    ["TARGETS", "not-json", "TARGETS"],
+    ["TARGETS", "[]", "TARGETS"],
+    ["POLICY_DIGEST", "short", "POLICY_DIGEST"],
+    ["MANAGEMENT_REPO", "invalid", "MANAGEMENT_REPO"],
+    ["MANAGEMENT_REF", "", "MANAGEMENT_REF"],
+    ["MANAGEMENT_SHA", "not-a-sha", "MANAGEMENT_SHA"],
+    ["MANAGEMENT_REPOSITORY_ID", "abc", "MANAGEMENT_REPOSITORY_ID"],
+    ["PUBLISH_REPO_ID", "example/packages", "PUBLISH_REPO_ID"],
+    ["PUBLISH_REPO_ID", "0", "PUBLISH_REPO_ID"],
+    ["MERGE_INSTALLATION", '{"repo_id":100}', "MERGE_INSTALLATION"],
+    ["APPROVER_USER_IDS", '{"bad":true}', "APPROVER_USER_IDS"],
+    ["RUNNING_PER_AUTHOR", "0", "RUNNING_PER_AUTHOR"],
+    ["WAITING_PER_AUTHOR", "11", "WAITING_PER_AUTHOR"],
+    ["RUNNING_TOTAL", "NaN", "RUNNING_TOTAL"],
+    ["GITHUB_APP_ID", "abc", "GITHUB_APP_ID"],
+    ["MERGE_APP_ID", config.GITHUB_APP_ID, "MERGE_APP_ID"],
+  ]
+  for (const [key, value, expectedName] of invalidBindings) {
+    expect(() => parseEnv({ ...config, [key]: value })).toThrow(expectedName)
+  }
+
+  const alarmQueue = config.QUEUE.getByName("alarm-failure-log")
+  snapshots.set(77, { author: 177, head: sha("7") })
+  await intake(alarmQueue, 77)
+  await alarms(6, alarmQueue)
+  await setAmbiguousDispatch(alarmQueue, 77, 60_000)
+  let failRuns = true
+  network.use(
+    http.get(`${actions}/workflows/merge-policy.yml/runs`, () =>
+      failRuns ? new HttpResponse(null, { status: 503 }) : undefined,
+    ),
+  )
+  const logged: string[] = []
+  const originalLog = console.log
+  console.log = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "))
+  }
+  try {
+    await expect(runDurableObjectAlarm(alarmQueue)).rejects.toThrow("returned 503")
+  } finally {
+    console.log = originalLog
+    failRuns = false
+  }
+  const logEventSchema = z.object({ event: z.string(), error: z.string().optional() })
+  expect(
+    logged.some((line) => {
+      try {
+        const parsed = logEventSchema.safeParse(JSON.parse(line))
+        return (
+          parsed.success &&
+          parsed.data.event === "tick_failed" &&
+          Boolean(parsed.data.error?.includes("503"))
+        )
+      } catch {
+        return false
+      }
+    }),
+  ).toBe(true)
+})

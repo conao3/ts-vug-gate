@@ -13,13 +13,17 @@ import {
   decisionSchema,
   dispatchSchema,
   id,
+  managementRef,
+  managementSha,
   oid,
+  publishRepoId,
+  queueLimit,
   reportSchema,
   sameCandidate,
   targetSchema,
   targets,
 } from "./protocol.ts"
-import type { Decision, Env, Report, Target } from "./protocol.ts"
+import type { Decision, Env, QueueLimitKey, Report, Target } from "./protocol.ts"
 
 const activeSchema = z.object({
   job: dispatchSchema,
@@ -227,8 +231,8 @@ export class MergeQueue extends DurableObject<Env> {
     )
   }
 
-  private limit(key: "RUNNING_PER_AUTHOR" | "WAITING_PER_AUTHOR" | "RUNNING_TOTAL") {
-    return z.number().int().min(1).max(10).parse(Number(this.env[key]))
+  private limit(key: QueueLimitKey) {
+    return queueLimit(this.env, key)
   }
 
   private async wake(delay: number) {
@@ -325,7 +329,7 @@ export class MergeQueue extends DurableObject<Env> {
     const verified = await this.github.readRun(run)
     if (
       verified.display_title !== `Merge policy ${active.job.id}` ||
-      verified.head_sha !== this.env.MANAGEMENT_SHA
+      verified.head_sha !== managementSha(this.env)
     ) {
       return new Response("Run identity mismatch", { status: 409 })
     }
@@ -428,13 +432,15 @@ export class MergeQueue extends DurableObject<Env> {
       if (outdated) return this.finish(entry)
       const latest = await this.github.snapshot(entry.target, entry.pr)
       if (!sameSnapshot(entry, latest)) return this.replace(entry.target, entry.pr, latest)
+      const currentManagementSha = managementSha(this.env)
+      const currentManagementRef = managementRef(this.env)
       active.attempted = Date.now() - 5_000
-      active.management = this.env.MANAGEMENT_SHA
+      active.management = currentManagementSha
       active.poll = Date.now() + POLL
       this.save(entry)
       try {
         const response = await this.github.managedRun(`workflows/${workflow}/dispatches`, "POST", {
-          ref: this.env.MANAGEMENT_REF,
+          ref: currentManagementRef,
           inputs: { candidate: JSON.stringify(active.job) },
         })
         active.run = z.object({ workflow_run_id: id }).parse(response).workflow_run_id
@@ -475,9 +481,10 @@ export class MergeQueue extends DurableObject<Env> {
     active.poll = Date.now() + POLL
     this.save(entry)
     if (run === undefined) return
+    const currentManagementSha = managementSha(this.env)
     const info = await this.github.readRun(run)
     if (info.status !== "completed") {
-      if ((outdated || info.head_sha !== this.env.MANAGEMENT_SHA) && !active.cancelled) {
+      if ((outdated || info.head_sha !== currentManagementSha) && !active.cancelled) {
         try {
           await this.github.managedRun(`runs/${run}/cancel`, "POST")
           active.cancelled = true
@@ -497,8 +504,8 @@ export class MergeQueue extends DurableObject<Env> {
     if (
       current.candidate &&
       sameCandidate(current.candidate, active.job) &&
-      info.head_sha !== this.env.MANAGEMENT_SHA &&
-      active.management !== this.env.MANAGEMENT_SHA
+      info.head_sha !== currentManagementSha &&
+      active.management !== currentManagementSha
     ) {
       this.save({
         ...current,
@@ -513,11 +520,11 @@ export class MergeQueue extends DurableObject<Env> {
       sameCandidate(current.candidate, active.job) &&
       !active.cancelled &&
       info.conclusion === "success" &&
-      info.head_sha === this.env.MANAGEMENT_SHA
+      info.head_sha === currentManagementSha
     this.finish(
       current,
       verified ? active.result : undefined,
-      info.head_sha !== this.env.MANAGEMENT_SHA,
+      info.head_sha !== currentManagementSha,
     )
   }
 
@@ -555,7 +562,7 @@ export class MergeQueue extends DurableObject<Env> {
       phase: entry.candidate ? "done" : "inactive",
       active: undefined,
       outcome,
-      outcomeManagement: entry.candidate ? this.env.MANAGEMENT_SHA : undefined,
+      outcomeManagement: entry.candidate ? managementSha(this.env) : undefined,
       review: outcome ? entry.active?.review : undefined,
       managementShaMismatch,
       dirty: entry.dirty || entry.candidate !== null,
@@ -587,11 +594,8 @@ export class MergeQueue extends DurableObject<Env> {
       }
       await this.github.verifyMergedCommit(target, attempt.candidate, sha)
       console.log(JSON.stringify({ event: "merge_verified", ...detail, sha }))
-      if (
-        !this.isMergeHalted() &&
-        this.env.PUBLISH_REPO_ID &&
-        Number(this.env.PUBLISH_REPO_ID) === attempt.target.repo_id
-      ) {
+      const configuredPublishRepo = publishRepoId(this.env)
+      if (!this.isMergeHalted() && configuredPublishRepo === attempt.target.repo_id) {
         try {
           await this.github.dispatchPublish(attempt.target, attempt.candidate, sha)
           console.log(JSON.stringify({ event: "publish_dispatched", ...detail, sha }))
@@ -694,11 +698,12 @@ export class MergeQueue extends DurableObject<Env> {
       this.save({ ...stale, staleVerified: undefined })
       return TICK
     }
+    const currentManagementSha = managementSha(this.env)
     const outdated = entries.find(
       (entry) =>
         entry.phase === "done" &&
         entry.candidate &&
-        entry.outcomeManagement !== this.env.MANAGEMENT_SHA,
+        entry.outcomeManagement !== currentManagementSha,
     )
     if (outdated) {
       this.save({
@@ -729,7 +734,7 @@ export class MergeQueue extends DurableObject<Env> {
       const eligible =
         notice.phase === "done" &&
         candidate &&
-        notice.outcomeManagement === this.env.MANAGEMENT_SHA &&
+        notice.outcomeManagement === currentManagementSha &&
         (notice.outcome === "auto_merge" || (target && notice.outcome === "requires_approval"))
       let mergeBranchMatches = false
       let latest: Snapshot | undefined
@@ -903,9 +908,14 @@ export class MergeQueue extends DurableObject<Env> {
   override alarm() {
     return this.runSerial(async () => {
       await this.ctx.storage.setAlarm(Date.now() + POLL)
-      const delay = await this.tick()
-      if (delay === null) await this.ctx.storage.deleteAlarm()
-      else await this.wake(delay)
+      try {
+        const delay = await this.tick()
+        if (delay === null) await this.ctx.storage.deleteAlarm()
+        else await this.wake(delay)
+      } catch (error) {
+        console.log(JSON.stringify({ event: "tick_failed", error: String(error) }))
+        throw error
+      }
     })
   }
 }
