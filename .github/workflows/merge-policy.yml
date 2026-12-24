@@ -27,7 +27,7 @@ jobs:
       - uses: cachix/install-nix-action@v32.1.1
       - run: nix build "$VUG" -o "$RUNNER_TEMP/vug"
       - id: inspect
-        run: python3 scripts/inspect.py inspect
+        run: python3 scripts/gate_inspect.py inspect
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: inspection
@@ -61,7 +61,7 @@ jobs:
       - id: build
         env:
           PACKAGES: ${{ needs.inspect.outputs.targets }}
-        run: python3 scripts/inspect.py build
+        run: python3 scripts/gate_inspect.py build
   repeat:
     needs: inspect
     if: needs.inspect.outputs.repeat != '[]'
@@ -82,7 +82,7 @@ jobs:
         env:
           PACKAGES: ${{ needs.inspect.outputs.repeat }}
           REBUILD: "1"
-        run: python3 scripts/inspect.py build
+        run: python3 scripts/gate_inspect.py build
   decide:
     name: Decide merge policy
     needs: [inspect, primary, repeat]
@@ -106,7 +106,7 @@ jobs:
         env:
           PRIMARY: ${{ needs.primary.result == 'success' && needs.primary.outputs.ids || '{}' }}
           REPEAT: ${{ needs.repeat.result == 'success' && needs.repeat.outputs.ids || '{}' }}
-        run: python3 scripts/inspect.py report
+        run: python3 scripts/gate_inspect.py report
   callback:
     needs: [decide]
     if: ${{ !cancelled() && fromJSON(inputs.candidate).id != null }}

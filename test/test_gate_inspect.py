@@ -6,17 +6,23 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import elf_abi
+import starlark_loads
 
 PINNED = "2786a2a72088ecf32aea5b3ec52099e6a7cff78f"
 
 
 def load_inspect(temp_dir: Path):
     spec = importlib.util.spec_from_file_location(
-        "vug_gate_inspect", Path(__file__).resolve().parent.parent / "scripts" / "inspect.py"
+        "gate_inspect_under_test", SCRIPTS / "gate_inspect.py"
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -449,7 +455,11 @@ class IsolatedChecksTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.module = load_inspect(self.root)
         self.store = self.root / "store"
-        self.module.STORE_PATH = re.compile(re.escape(str(self.store)) + r"/[a-z0-9-]+")
+        store_path = re.compile(re.escape(str(self.store)) + r"/[a-z0-9-]+")
+        for module in (self.module, elf_abi):
+            patch = mock.patch.object(module, "STORE_PATH", store_path)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -476,11 +486,11 @@ class IsolatedChecksTest(unittest.TestCase):
         closure = {str(glibc), str(zlib), str(app)}
         rpath = f"{zlib}/lib:{glibc}/lib"
         self.write(app / "bin/old", elf_bytes(str(loader), ["libz.so.1", "libc.so.6"], rpath=rpath))
-        self.assertIsNone(self.module.elf(str(app / "bin/old"))["runpath"])
+        self.assertIsNone(elf_abi.elf(str(app / "bin/old"))["runpath"])
         self.assertEqual(self.abi([str(app)], closure), [])
         self.write(app / "bin/old", elf_bytes(str(loader), ["libz.so.1", "libc.so.6"], runpath="",
                                               rpath=rpath))
-        self.assertEqual(self.module.elf(str(app / "bin/old"))["runpath"], [])
+        self.assertEqual(elf_abi.elf(str(app / "bin/old"))["runpath"], [])
         problems = self.abi([str(app)], closure)
         self.assertTrue(any("libz.so.1 needed by" in problem for problem in problems), problems)
 
@@ -532,7 +542,7 @@ class IsolatedChecksTest(unittest.TestCase):
         (app / "bin/a.so").symlink_to("tool")
         outputs = [str(app)]
         closure = {str(app), str(dependency), str(glibc)}
-        self.assertEqual(self.module.entry_points(outputs, closure), ([(str(tool), str(binary))], []))
+        self.assertEqual(elf_abi.entry_points(outputs, closure), ([(str(tool), str(binary))], []))
         problems, executables = self.module.abi(outputs, closure)
         self.assertEqual(executables, [str(tool)])
         self.assertTrue(any(problem.startswith(f"{tool}: libmissing.so needed by")
@@ -545,7 +555,7 @@ class IsolatedChecksTest(unittest.TestCase):
         struct.pack_into("<Q", data, interp_filesz, len(data))
         binary = self.write(app / "bin/tool", data)
         with self.assertRaisesRegex(ValueError, "PT_INTERP segment extends beyond the file"):
-            self.module.elf(binary)
+            elf_abi.elf(binary)
         self.assertRegex(self.abi([str(app)], {str(app)})[0],
                          "unparseable ELF object.*PT_INTERP segment extends beyond the file")
 
@@ -557,7 +567,7 @@ class IsolatedChecksTest(unittest.TestCase):
         struct.pack_into("<Q", data, interp_filesz, len(interp))
         binary = self.write(app / "bin/tool", data)
         with self.assertRaisesRegex(ValueError, "PT_INTERP string is not NUL-terminated"):
-            self.module.elf(binary)
+            elf_abi.elf(binary)
         self.assertRegex(self.abi([str(app)], {str(app)})[0],
                          "unparseable ELF object.*PT_INTERP string is not NUL-terminated")
 
@@ -600,7 +610,7 @@ class IsolatedChecksTest(unittest.TestCase):
             elf_bytes("/lib/ld.so", ["libc.so.6", "libz.so.1"], "$ORIGIN/../lib:/x", "liba.so"),
         )
         self.assertEqual(
-            self.module.elf(binary),
+            elf_abi.elf(binary),
             {
                 "interp": "/lib/ld.so",
                 "needed": ["libc.so.6", "libz.so.1"],
@@ -609,7 +619,7 @@ class IsolatedChecksTest(unittest.TestCase):
                 "runpath": ["$ORIGIN/../lib", "/x"],
             },
         )
-        self.assertIsNone(self.module.elf(self.write(self.root / "script", b"#!/bin/sh\n")))
+        self.assertIsNone(elf_abi.elf(self.write(self.root / "script", b"#!/bin/sh\n")))
 
     def test_process_unit_abi(self):
         glibc, zlib, other, app = (self.store / name for name in ("glibc", "zlib", "zlib-two", "app"))
@@ -900,12 +910,12 @@ load(\"\"\"//lib/three.star\"\"\", z = 'z')
 # load("//lib/comment.star", "c")
 TEXT = 'load("//lib/string.star", "s")'
 """)
-        self.assertEqual(self.module.loads(file), ["//lib/one.star", "//lib/two.star", "//lib/three.star"])
-        self.assertIsNone(self.module.loads(self.write(self.root / "b.star", b"load(NAME, 'x')\n")))
-        self.assertIsNone(self.module.loads(self.write(self.root / "c.star", b"load(\n")))
+        self.assertEqual(starlark_loads.loads(file), ["//lib/one.star", "//lib/two.star", "//lib/three.star"])
+        self.assertIsNone(starlark_loads.loads(self.write(self.root / "b.star", b"load(NAME, 'x')\n")))
+        self.assertIsNone(starlark_loads.loads(self.write(self.root / "c.star", b"load(\n")))
 
     def test_load_paths_match_rust_vug(self):
-        target = self.module.load_target
+        target = starlark_loads.load_target
         record = "packages/he/hello/versions/1.star"
         self.assertEqual(target(record, "//lib/release.star"), "lib/release.star")
         self.assertEqual(target(record, "./helper.star"), "packages/he/hello/versions/helper.star")
@@ -1118,7 +1128,7 @@ pkgs.zlib // { meta.license.redistributable = false; }
         ph2 = struct.pack("<IIQQQQQQ", 3, 4, off2, 0, 0, len(second), len(second), 1)
         bad = self.write(self.root / "dup-interp", bytes(header) + ph1 + ph2 + first + second)
         with self.assertRaisesRegex(ValueError, "multiple PT_INTERP"):
-            self.module.elf(bad)
+            elf_abi.elf(bad)
 
     @unittest.skipUnless(shutil.which("sh"), "needs sh")
     def test_dump_hash_drains_stderr(self):
@@ -1135,8 +1145,8 @@ pkgs.zlib // { meta.license.redistributable = false; }
         candidate = self.root / "escapes"
         self.write(candidate / "lib/release.star", b"def source(): pass\n")
         self.write(candidate / "lib/other.star", b"def other(): pass\n")
-        self.assertIsNone(self.module.loads(self.write(candidate / "r.star", b"load(r'//lib/x.star', 'a')\n")))
-        self.assertIsNone(self.module.loads(self.write(candidate / "e.star", b"load('//lib/\\x41.star', 'a')\n")))
+        self.assertIsNone(starlark_loads.loads(self.write(candidate / "r.star", b"load(r'//lib/x.star', 'a')\n")))
+        self.assertIsNone(starlark_loads.loads(self.write(candidate / "e.star", b"load('//lib/\\x41.star', 'a')\n")))
         self.write(candidate / "packages/he/hello/versions/1.star", b"load('//packages/he/hello/helper.star', 'h')\n")
         self.write(candidate / "packages/he/hello/helper.star", b"load('//lib/release.star', 's')\n")
         self.write(candidate / "packages/gr/grep/versions/1.star", b"X = 1\n")
@@ -1147,47 +1157,47 @@ pkgs.zlib // { meta.license.redistributable = false; }
     def test_malformed_elf_fails_abi(self):
         broken = self.write(self.root / "out" / "bin" / "broken", b"\x7fELF\x02\x01" + b"\0" * 10)
         with self.assertRaisesRegex(ValueError, "unparseable ELF"):
-            self.module.elf(str(broken))
-        self.assertIsNone(self.module.elf(str(self.write(self.root / "out" / "bin" / "script", b"#!/bin/sh\n"))))
+            elf_abi.elf(str(broken))
+        self.assertIsNone(elf_abi.elf(str(self.write(self.root / "out" / "bin" / "script", b"#!/bin/sh\n"))))
         problems = self.abi([str(self.root / "out")], set())
         self.assertTrue(any("unparseable ELF" in problem for problem in problems), problems)
 
     def test_elf_boundary_and_origin_escape_checks(self):
         short_header = self.write(self.root / "short-hdr", b"\x7fELF\x02\x01\x01" + b"\0" * 30)
         with self.assertRaisesRegex(ValueError, "truncated ELF header"):
-            self.module.elf(short_header)
+            elf_abi.elf(short_header)
 
         small_phent = bytearray(elf_bytes("/lib/ld.so"))
         struct.pack_into("<H", small_phent, 54, 16)
         with self.assertRaisesRegex(ValueError, "program header entry is too small"):
-            self.module.elf(self.write(self.root / "small-phent", small_phent))
+            elf_abi.elf(self.write(self.root / "small-phent", small_phent))
 
         oob_phdr = bytearray(elf_bytes("/lib/ld.so"))
         struct.pack_into("<H", oob_phdr, 56, 200)
         with self.assertRaisesRegex(ValueError, "program header table extends beyond the file"):
-            self.module.elf(self.write(self.root / "oob-phdr", oob_phdr))
+            elf_abi.elf(self.write(self.root / "oob-phdr", oob_phdr))
 
         base_elf = bytearray(elf_bytes("/lib/ld.so", ["libc.so.6"]))
         struct.pack_into("<I", base_elf, 64 + 2 * 56, 2)
         with self.assertRaisesRegex(ValueError, "multiple PT_DYNAMIC segments"):
-            self.module.elf(self.write(self.root / "dup-dyn", base_elf))
+            elf_abi.elf(self.write(self.root / "dup-dyn", base_elf))
 
         oob_dyn = bytearray(elf_bytes("/lib/ld.so", ["libc.so.6"]))
         struct.pack_into("<Q", oob_dyn, 64 + 56 + 32, len(oob_dyn))
         with self.assertRaisesRegex(ValueError, "PT_DYNAMIC segment extends beyond the file"):
-            self.module.elf(self.write(self.root / "oob-dyn", oob_dyn))
+            elf_abi.elf(self.write(self.root / "oob-dyn", oob_dyn))
 
         unterm_str = bytearray(elf_bytes(None, ["libc.so.6"]))
         str_pos = unterm_str.index(b"libc.so.6\0")
         struct.pack_into("<Q", unterm_str, 64 + 32, str_pos + len(b"libc.so.6"))
         with self.assertRaisesRegex(ValueError, "DT_STRTAB string is not NUL-terminated"):
-            self.module.elf(self.write(self.root / "unterm-str", unterm_str))
+            elf_abi.elf(self.write(self.root / "unterm-str", unterm_str))
 
         oob_needed = bytearray(elf_bytes(None, ["libc.so.6"]))
         dyn_off = struct.unpack_from("<Q", oob_needed, 64 + 56 + 8)[0]
         struct.pack_into("<qQ", oob_needed, dyn_off, 1, len(oob_needed) + 100)
         with self.assertRaisesRegex(ValueError, "DT_STRTAB string offset is outside its PT_LOAD segment"):
-            self.module.elf(self.write(self.root / "oob-needed", oob_needed))
+            elf_abi.elf(self.write(self.root / "oob-needed", oob_needed))
 
         glibc, zlib, loader = self.libraries()
         app = self.store / "app"
@@ -1460,10 +1470,10 @@ pkgs.zlib // { meta.license.redistributable = false; }
                 self.module.report()
             self.assertEqual(exited.exception.code, 1)
 
-        script_path = Path(__file__).resolve().parent.parent / "scripts" / "inspect.py"
+        script_path = SCRIPTS / "gate_inspect.py"
         clean_env = {k: v for k, v in os.environ.items() if k != "CANDIDATE"}
         help_res = subprocess.run(
-            [__import__("sys").executable, str(script_path), "--help"],
+            [sys.executable, str(script_path), "--help"],
             env=clean_env,
             capture_output=True,
             text=True,
@@ -1471,7 +1481,7 @@ pkgs.zlib // { meta.license.redistributable = false; }
         self.assertEqual(help_res.returncode, 0, help_res.stderr)
         self.assertIn("inspect", help_res.stdout)
         no_arg_res = subprocess.run(
-            [__import__("sys").executable, str(script_path)],
+            [sys.executable, str(script_path)],
             env=clean_env,
             capture_output=True,
             text=True,
@@ -1492,6 +1502,60 @@ pkgs.zlib // { meta.license.redistributable = false; }
         self.assertEqual(len(merge_matches), 1)
         self.assertEqual(len(publish_matches), 1)
         self.assertEqual(merge_matches[0][0], publish_matches[0][0])
+
+    def test_only_the_upload_job_receives_cache_credentials(self):
+        text = (SCRIPTS.parent / ".github/workflows/publish-cache.yml").read_text()
+        build, upload = text.split("\n  upload:\n")
+        self.assertNotIn("secrets.", build)
+        self.assertIn("scripts/publish.py build", build)
+        self.assertIn("secrets.VUG_CACHE_SIGNING_KEY", upload)
+        self.assertIn("scripts/publish.py upload", upload)
+        for evaluation in ("nix build", "inputs.publish"):
+            self.assertNotIn(evaluation, upload)
+
+
+class NixRequestContractTest(unittest.TestCase):
+    """The JSON requests carry exactly the attributes that the Nix expressions read."""
+
+    def attributes(self, file, name):
+        text = re.sub(r"^\s*#.*$", "", (SCRIPTS / file).read_text(), flags=re.MULTILINE)
+        used = set(re.findall(rf"(?<![\w.]){name}\.([a-z_][a-z0-9_]*)", text))
+        for names in re.findall(rf"inherit \({name}\)([^;]*);", text):
+            used |= set(names.split())
+        return used
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.module = load_inspect(Path(tmp.name))
+        self.build = {
+            "nixpkgs_rev": PINNED, "nix_system": "x86_64-linux", "nix_attribute": ["hello"],
+            "outputs": ["out"], "version": "2.12.2", "recipe": "recipes/custom.nix",
+            "recipe_file": "custom.nix", "recipe_sha256": "1" * 64,
+            "source": {"url": "https://example.test/a.tar.gz", "sha256": "5" * 64},
+            "patches": [{"file": "fix.patch", "sha256": "6" * 64}],
+        }
+
+    def test_realise_request(self):
+        request = self.module.realise_request(self.build, [self.build])
+        overlay = request["overlay_packages"][0]
+        self.assertEqual(self.attributes("realise.nix", "r"), set(request))
+        self.assertEqual(self.attributes("realise.nix", "o"), set(overlay))
+        self.assertEqual(self.attributes("realise.nix", "p"), set(overlay["patches"][0]))
+        self.assertEqual(set(overlay["source"]), {"url", "sha256"})
+        self.assertEqual(set(request["package"]), {"attr", "outputs"})
+
+    def test_smoke_request(self):
+        requests = []
+
+        def nix(*args, **kwargs):
+            requests.append(json.loads(args[args.index("--argstr") + 2]))
+            return json.dumps(None)
+
+        with mock.patch.object(self.module, "nix", side_effect=nix):
+            with self.assertRaisesRegex(ValueError, "Invalid smoke derivation"):
+                self.module.smoke(self.build, ["/nix/store/a"], ["/nix/store/a/bin/hello"])
+        self.assertEqual(self.attributes("smoke.nix", "r"), set(requests[0]))
 
 
 if __name__ == "__main__":

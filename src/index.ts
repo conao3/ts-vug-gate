@@ -1,5 +1,6 @@
 import { createRemoteJWKSet, jwtVerify } from "jose"
 import * as z from "zod"
+import { verifyAccess } from "./access.ts"
 import { workflow } from "./github.ts"
 import { id, parseEnv, reportSchema } from "./protocol.ts"
 import type { Env } from "./protocol.ts"
@@ -12,6 +13,8 @@ const issuer = "https://token.actions.githubusercontent.com"
 const keys = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks`))
 const MAX_WEBHOOK_BYTES = 5 * 1024 * 1024
 const MAX_RESULT_BYTES = 256 * 1024
+const MAX_RESUME_BYTES = 1024
+const resumeSchema = z.strictObject({ at: z.number().int().positive() })
 const envelope = z.object({
   repository: z.object({ id, default_branch: z.string().min(1).optional() }),
   number: id.optional(),
@@ -113,9 +116,45 @@ async function workflowRun(authorization: string | null, config: ReturnType<type
   }
 }
 
+async function readJson(request: Request, maxBytes: number): Promise<unknown> {
+  let body: ArrayBuffer
+  try {
+    body = await readBodyWithLimit(request, maxBytes)
+  } catch (error) {
+    if (error instanceof InvalidContentLengthError || error instanceof BodyTooLargeError)
+      return null
+    throw error
+  }
+  try {
+    return JSON.parse(decoder.decode(body))
+  } catch {
+    return null
+  }
+}
+
+async function admin(request: Request, env: Env, path: "/admin/state" | "/admin/resume") {
+  const { access } = parseEnv(env)
+  if (!access) return new Response(null, { status: 404 })
+  if (request.method !== (path === "/admin/state" ? "GET" : "POST")) {
+    return new Response(null, { status: 405 })
+  }
+  if (!(await verifyAccess(request.headers.get("cf-access-jwt-assertion"), access))) {
+    return new Response("Invalid Access identity", { status: 401 })
+  }
+  const stub = env.QUEUE.getByName("merge-policy")
+  if (path === "/admin/state") return stub.fetch(`https://queue.internal${path}`)
+  const resume = resumeSchema.safeParse(await readJson(request, MAX_RESUME_BYTES))
+  if (!resume.success) return new Response("Invalid resume request", { status: 400 })
+  return stub.fetch(`https://queue.internal${path}`, {
+    method: "POST",
+    body: JSON.stringify(resume.data),
+  })
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request: Request, env) {
     const path = new URL(request.url).pathname
+    if (path === "/admin/state" || path === "/admin/resume") return admin(request, env, path)
     if (path !== "/webhook" && path !== "/result") {
       return new Response(null, { status: 404 })
     }

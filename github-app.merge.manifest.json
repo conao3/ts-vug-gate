@@ -5,7 +5,7 @@
   "public": false,
   "default_permissions": {
     "contents": "write",
-    "pull_requests": "read",
+    "pull_requests": "write",
     "checks": "read"
   },
   "default_events": []

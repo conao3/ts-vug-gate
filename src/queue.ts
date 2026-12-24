@@ -47,7 +47,15 @@ const entrySchema = z.object({
   author: id,
   head: oid,
   candidate: candidateSchema.nullable(),
-  phase: z.enum(["waiting", "deferred", "running", "done", "inactive", "waiting_for_sync"]),
+  phase: z.enum([
+    "waiting",
+    "deferred",
+    "running",
+    "done",
+    "inactive",
+    "waiting_for_sync",
+    "empty",
+  ]),
   queued: z.number(),
   updatedAt: z.number().optional(),
   failures: z.number().int().nonnegative().optional(),
@@ -55,6 +63,7 @@ const entrySchema = z.object({
   active: activeSchema.optional(),
   dirty: z.boolean(),
   synced: z.boolean().optional(),
+  empty: z.boolean().optional(),
   sameRepo: z.boolean().optional(),
   syncAttempted: oid.optional(),
   checkId: id.optional(),
@@ -76,11 +85,20 @@ const attemptSchema = z.object({
   sha: oid.optional(),
   failures: z.number(),
 })
+const haltSchema = z.object({
+  repo: z.string(),
+  pr: id,
+  sha: oid.optional(),
+  reason: z.string(),
+  at: z.number(),
+})
+type Halt = z.infer<typeof haltSchema>
 type Attempt = z.infer<typeof attemptSchema>
 type Active = z.infer<typeof activeSchema>
 type Entry = z.infer<typeof entrySchema>
 type Snapshot = Awaited<ReturnType<GitHub["snapshot"]>>
 const intakeSchema = z.object({ repo: id, pr: id.optional() })
+const resumeSchema = z.strictObject({ at: z.number() })
 const completionSchema = z.object({ run: id, report: reportSchema })
 const TICK = 1_000
 const POLL = 60_000
@@ -123,6 +141,11 @@ function checkNotice(entry: Entry, approved = false) {
         status: "completed",
         summary: "Waiting for the pull request branch to sync with the base branch.",
       } as const
+    case "empty":
+      return {
+        status: "completed",
+        summary: "The pull request has no commits to merge: the base branch contains its head.",
+      } as const
     case "done":
       return {
         status: "completed",
@@ -149,6 +172,7 @@ function sameSnapshot(entry: Entry, next: Snapshot) {
     entry.head === next.head &&
     entry.author === next.author &&
     (entry.synced ?? true) === next.synced &&
+    (entry.empty ?? false) === next.empty &&
     (entry.candidate && next.candidate
       ? sameCandidate(entry.candidate, next.candidate)
       : entry.candidate === next.candidate)
@@ -226,6 +250,13 @@ export class MergeQueue extends DurableObject<Env> {
     )
   }
 
+  private mergeHalt() {
+    const row = this.ctx.storage.sql
+      .exec<{ value: string }>("SELECT value FROM state WHERE key = 'merge_halted'")
+      .toArray()[0]
+    return row ? haltSchema.parse(JSON.parse(row.value)) : null
+  }
+
   private isMergeHalted() {
     return (
       this.ctx.storage.sql
@@ -234,7 +265,7 @@ export class MergeQueue extends DurableObject<Env> {
     )
   }
 
-  private haltMerges(detail: { repo: string; pr: number; sha?: string; reason: string }) {
+  private haltMerges(detail: Omit<Halt, "at">) {
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
         "INSERT INTO state (key, value) VALUES ('merge_halted', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -402,7 +433,9 @@ export class MergeQueue extends DurableObject<Env> {
         : !next.candidate
           ? "inactive"
           : !next.synced
-            ? "waiting_for_sync"
+            ? next.empty
+              ? "empty"
+              : "waiting_for_sync"
             : authorWaiting >= this.limit("WAITING_PER_AUTHOR")
               ? "deferred"
               : "waiting"
@@ -416,6 +449,7 @@ export class MergeQueue extends DurableObject<Env> {
         dirty: !next.merged,
         merged: next.merged || undefined,
         synced: next.synced,
+        empty: next.empty || undefined,
         sameRepo: next.sameRepo,
         queued: prior?.queued ?? Date.now(),
         updatedAt: Date.now(),
@@ -481,6 +515,47 @@ export class MergeQueue extends DurableObject<Env> {
     return new Response(null, { status: 204 })
   }
 
+  private adminState() {
+    const attempt = this.mergeAttempt()
+    return Response.json({
+      merge_halted: this.mergeHalt(),
+      merge_attempt: attempt
+        ? {
+            repo: attempt.target.repo,
+            pr: attempt.candidate.pr,
+            sha: attempt.sha,
+            started: attempt.started,
+            failures: attempt.failures,
+          }
+        : null,
+      entries: this.entries().map((entry) => ({
+        repo: entry.target.repo,
+        pr: entry.pr,
+        head: entry.head,
+        phase: entry.phase,
+        outcome: entry.outcome,
+        run: entry.active?.run,
+        merge_pending: entry.mergePending ?? false,
+        failures: entry.failures ?? 0,
+        retry_at: entry.retryAt,
+      })),
+    })
+  }
+
+  private async resume(at: number) {
+    const halt = this.mergeHalt()
+    if (halt?.at !== at) return new Response("The halt does not match", { status: 409 })
+    await this.wake(TICK)
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM state WHERE key = 'merge_halted'")
+      this.ctx.storage.sql.exec(
+        "UPDATE queue SET entry = json_set(entry, '$.dirty', json('true')) WHERE json_extract(entry, '$.phase') = 'done'",
+      )
+    })
+    console.log(JSON.stringify({ event: "merge_resumed", halt }))
+    return new Response(null, { status: 204 })
+  }
+
   override fetch(request: Request) {
     return this.runSerial(async () => {
       switch (new URL(request.url).pathname) {
@@ -491,6 +566,12 @@ export class MergeQueue extends DurableObject<Env> {
         case "/result": {
           const { run, report } = completionSchema.parse(await request.json())
           return this.accept(run, report)
+        }
+        case "/admin/state":
+          return this.adminState()
+        case "/admin/resume": {
+          const { at } = resumeSchema.parse(await request.json())
+          return this.resume(at)
         }
         default:
           return new Response(null, { status: 404 })
@@ -742,7 +823,7 @@ export class MergeQueue extends DurableObject<Env> {
     if (entry.candidate && entry.synced === false) {
       this.save({
         ...entry,
-        phase: "waiting_for_sync",
+        phase: entry.empty ? "empty" : "waiting_for_sync",
         active: undefined,
         outcome: undefined,
         outcomeManagement: undefined,

@@ -1,30 +1,29 @@
-"""Publish signed exception overlay paths as a standard Nix binary cache."""
+"""Publish signed exception overlay paths as a standard Nix binary cache.
 
-import sys
+`build` evaluates and builds a registry commit and stages an unsigned cache. `upload` signs and
+uploads that stage and evaluates no Nix expression, so only it needs the cache credentials.
+"""
 
-if __name__ == "__main__" and not sys.flags.safe_path:
-    # Do not shadow Python's standard inspect module with the neighboring CLI.
-    sys.path.pop(0)
-
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import hmac
-from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-spec = spec_from_file_location("vug_gate_inspect", Path(__file__).with_name("inspect.py"))
-gate = module_from_spec(spec)
-spec.loader.exec_module(gate)
+import gate_inspect as gate
 
+STAGE = gate.TEMP / "cache"
 CACHE_INFO = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 41\n"
 NAR_KEY = re.compile(r"nar/[a-z0-9]+\.nar\.zst")
 BRANCH_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,254}")
@@ -318,12 +317,56 @@ def verify_public(public_url, infos, key_name):
             raise ValueError(f"Public {key} is missing the {key_name} signature")
 
 
-def export_cache(paths, stage, key):
-    with tempfile.NamedTemporaryFile(mode="w", dir=stage.parent) as key_file:
+def export_cache(paths, stage, work):
+    """Stage the unsigned cache objects of the selected paths."""
+    # nix copy exports the entire closure. Stage just the selected paths' objects.
+    closure = work / "closure"
+    gate.nix("copy", "--to", f"{closure.as_uri()}?compression=zstd", *paths)
+    (stage / "nar").mkdir(parents=True)
+    for path in paths:
+        key = narinfo_key(path)
+        info = staged_info(closure, key)
+        shutil.copyfile(closure / key, stage / key)
+        shutil.copyfile(closure / info["URL"], stage / info["URL"])
+
+
+def staged_info(stage, key):
+    file = stage / key
+    if file.is_symlink() or not file.is_file():
+        raise ValueError(f"Invalid staged file {key}")
+    info = narinfo(file.read_bytes())
+    nar = info.get("URL", "")
+    if (narinfo_key(info.get("StorePath", "")) != key or not info.get("NarHash")
+            or not NAR_KEY.fullmatch(nar)):
+        raise ValueError(f"Invalid staged narinfo {key}")
+    if (stage / nar).is_symlink() or not (stage / nar).is_file():
+        raise ValueError(f"Invalid staged file {nar}")
+    return info
+
+
+def staged_paths(stage):
+    """The store paths of a stage, which must not carry signatures or unreferenced files."""
+    paths, expected = [], set()
+    for file in sorted(stage.glob("*.narinfo")):
+        info = staged_info(stage, file.name)
+        if info.get("Sig"):
+            raise ValueError(f"The staged narinfo {file.name} is already signed")
+        paths.append(info["StorePath"])
+        expected |= {file.name, info["URL"]}
+    actual = {file.relative_to(stage).as_posix() for file in stage.rglob("*")} - {"nar"}
+    if not paths or actual != expected:
+        raise ValueError("The staged cache does not match its narinfo files")
+    return paths
+
+
+def sign_cache(paths, stage, key, work):
+    """Verify the staged NAR hashes, then sign the staged narinfo files."""
+    store = f"{stage.as_uri()}?compression=zstd"
+    gate.nix("store", "verify", "--store", store, "--no-trust", *paths)
+    with tempfile.NamedTemporaryFile(mode="w", dir=work) as key_file:
         key_file.write(key + "\n")
         key_file.flush()
-        gate.nix("store", "sign", "--key-file", key_file.name, *paths)
-    gate.nix("copy", "--to", f"{stage.as_uri()}?compression=zstd", *paths)
+        gate.nix("store", "sign", "--store", store, "--key-file", key_file.name, *paths)
     (stage / "nix-cache-info").write_bytes(CACHE_INFO)
 
 
@@ -331,14 +374,11 @@ def upload_cache(stage, paths, r2, public_url, key_name):
     infos, nars = {}, set()
     for path in paths:
         key = narinfo_key(path)
-        info = narinfo((stage / key).read_bytes())
-        nar = info["URL"]
-        if (info["StorePath"] != path or not info.get("NarHash") or not NAR_KEY.fullmatch(nar)
-                or not signed_by(info, key_name)):
+        info = staged_info(stage, key)
+        if info["StorePath"] != path or not signed_by(info, key_name):
             raise ValueError(f"Invalid signed local narinfo for {path}")
         infos[key] = info
-        nars.add(nar)
-    # nix copy exports the entire closure. Upload just the selected paths' objects.
+        nars.add(info["URL"])
     for key in sorted(nars):
         upload_nar(r2, key, stage / key)
     for key, info in infos.items():
@@ -354,18 +394,19 @@ def key_name(key):
     return name
 
 
-def publish(request, work):
+def build(request, work, stage=STAGE):
+    """Build the selected overlays and stage their unsigned cache objects. Returns whether any exist."""
     root, selected = registry(request, work)
     if not selected:
         print("No public overlay versions to publish.")
-        return
+        return False
     staging = work / "verified-inputs"
     builds = {path: gate.plan_record(path, value, metadata, root, staging)
               for path, (value, metadata) in selected.items()}
     gate.verify_staged_inputs(staging)
     outputs = set()
-    for path, build in builds.items():
-        result = gate.resolve(build, staging=staging, publish=True)
+    for path, planned in builds.items():
+        result = gate.resolve(planned, staging=staging, publish=True)
         if result is None:
             print(f"Skipping {path}: derivation is not redistributable.")
             continue
@@ -373,8 +414,14 @@ def publish(request, work):
     paths = uncached(gate.path_info(sorted(outputs), recursive=True)) if outputs else []
     if not paths:
         print("No redistributable store paths outside cache.nixos.org to publish.")
-        return
+        return False
+    export_cache(paths, stage, work)
+    print(f"Staged {len(paths)} unsigned store paths.")
+    return True
 
+
+def upload(work, stage=STAGE):
+    """Sign the staged cache objects and upload them to R2."""
     signing_key = os.environ["VUG_CACHE_SIGNING_KEY"]
     name = key_name(os.environ["VUG_CACHE_PUBLIC_KEY"])
     if key_name(signing_key) != name:
@@ -382,16 +429,30 @@ def publish(request, work):
     public_url = https_url(os.environ["VUG_CACHE_PUBLIC_URL"]).geturl().rstrip("/")
     r2 = R2(os.environ["VUG_CACHE_S3_ENDPOINT"], os.environ["VUG_CACHE_S3_ACCESS_KEY_ID"],
             os.environ["VUG_CACHE_S3_SECRET_ACCESS_KEY"])
-    stage = work / "cache"
-    export_cache(paths, stage, signing_key)
+    paths = uncached(staged_paths(stage))
+    if not paths:
+        print("cache.nixos.org already serves every staged store path.")
+        return
+    sign_cache(paths, stage, signing_key, work)
     upload_cache(stage, paths, r2, public_url, name)
     print(f"Published and verified {len(paths)} signed store paths.")
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Build, sign and upload the vug Nix binary cache.")
+    parser.add_argument("operation", choices=("build", "upload"), help="Publishing stage to execute")
+    operation = parser.parse_args(argv).operation
     try:
         with tempfile.TemporaryDirectory(prefix="vug-publish-", dir=gate.TEMP) as work:
-            publish(payload(os.environ["PUBLISH"]), Path(work))
+            if operation == "build":
+                gate.emit(publish=build(payload(os.environ["PUBLISH"]), Path(work)))
+            else:
+                upload(Path(work))
     except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
-        print(f"Cache publishing failed: {error}", file=sys.stderr)
+        detail = (getattr(error, "stderr", None) or "").strip()
+        print(f"Cache publishing failed: {error}" + (f": {detail}" if detail else ""), file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

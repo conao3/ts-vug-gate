@@ -214,7 +214,7 @@ export class GitHub {
     }
     const policy_digest = policyDigest(this.env)
     if (pull.state !== "open" || pull.draft || pull.base.ref !== repository.default_branch) {
-      return { ...state, synced: false, candidate: null }
+      return { ...state, synced: false, empty: false, candidate: null }
     }
     const ref = repository.default_branch.split("/").map(encodeURIComponent).join("/")
     const [base, head, mergeCommit] = await Promise.all([
@@ -241,7 +241,14 @@ export class GitHub {
       tree_oid: head.tree.sha,
       policy_digest,
     }
-    return { ...state, mergeCommit, synced: comparison.status === "ahead", candidate }
+    return {
+      ...state,
+      mergeCommit,
+      synced: comparison.status === "ahead",
+      // The base already contains every commit of the head.
+      empty: comparison.status === "identical" || comparison.status === "behind",
+      candidate,
+    }
   }
 
   private async testMergeCommit(token: string, root: string, pr: number) {

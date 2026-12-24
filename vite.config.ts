@@ -26,6 +26,8 @@ export default defineConfig({
           MANAGEMENT_SHA: "0".repeat(40),
           MANAGEMENT_REPOSITORY_ID: "90",
           POLICY_DIGEST: "7".repeat(64),
+          ACCESS_TEAM_DOMAIN: "example.cloudflareaccess.com",
+          ACCESS_AUD: "8".repeat(64),
           TARGETS: JSON.stringify([
             { repo: "example/packages", repo_id: 99, installation_id: 10 },
             { repo: "example/strict-packages", repo_id: 100, installation_id: 11 },

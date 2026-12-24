@@ -48,6 +48,8 @@ export const reportSchema = z.strictObject({
 })
 export type Report = z.infer<typeof reportSchema>
 
+export type AccessConfig = { teamDomain: string; audience: string }
+
 export type Env = {
   QUEUE: DurableObjectNamespace
   GITHUB_APP_ID: string
@@ -59,6 +61,8 @@ export type Env = {
   MERGE_APP_PRIVATE_KEY?: string
   MERGE_INSTALLATION?: string
   APPROVER_USER_IDS?: string
+  ACCESS_TEAM_DOMAIN?: string
+  ACCESS_AUD?: string
   MANAGEMENT_REPO: string
   MANAGEMENT_REF: string
   MANAGEMENT_SHA: string
@@ -164,6 +168,22 @@ export function approverUserIds(env: Env) {
   return new Set(parsed.data)
 }
 
+export function accessConfig(env: Env): AccessConfig | null {
+  if (!env.ACCESS_TEAM_DOMAIN && !env.ACCESS_AUD) return null
+  const teamDomain = z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9-]*\.cloudflareaccess\.com$/)
+    .safeParse(env.ACCESS_TEAM_DOMAIN)
+  if (!teamDomain.success) {
+    invalidBinding("ACCESS_TEAM_DOMAIN", "expected <team>.cloudflareaccess.com")
+  }
+  const audience = digest.safeParse(env.ACCESS_AUD)
+  if (!audience.success) {
+    invalidBinding("ACCESS_AUD", "expected the 64-character hex audience tag of the application")
+  }
+  return { teamDomain: teamDomain.data, audience: audience.data }
+}
+
 export function targets(env: Env) {
   const value = parseJson("TARGETS", env.TARGETS, "a non-empty JSON array of target repositories")
   const parsed = targetsSchema.safeParse(value)
@@ -224,6 +244,7 @@ export function parseEnv(env: Env) {
     publishRepoId: publishRepoId(env),
     mergeInstallation: mergeConfig,
     approverUserIds: approverUserIds(env),
+    access: accessConfig(env),
     runningPerAuthor: queueLimit(env, "RUNNING_PER_AUTHOR"),
     waitingPerAuthor: queueLimit(env, "WAITING_PER_AUTHOR"),
     runningTotal: queueLimit(env, "RUNNING_TOTAL"),

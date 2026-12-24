@@ -1,20 +1,17 @@
 from datetime import datetime, timezone
 import hashlib
-import importlib.util
 import io
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from test_inspect import sample_metadata, sample_record
+from test_gate_inspect import sample_metadata, sample_record
 
-spec = importlib.util.spec_from_file_location(
-    "vug_gate_publish", Path(__file__).resolve().parent.parent / "scripts" / "publish.py"
-)
-publish = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(publish)
+import publish
 
 FIRST = "/nix/store/" + "a" * 32 + "-first"
 SECOND = "/nix/store/" + "b" * 32 + "-second"
@@ -188,7 +185,7 @@ class PublishCacheTest(unittest.TestCase):
             mock.patch.object(publish.gate, "nix") as nix,
             mock.patch.object(publish, "upload_cache") as upload,
         ):
-            publish.publish({}, Path(tmp))
+            self.assertFalse(publish.build({}, Path(tmp)))
             nix.assert_not_called()
             upload.assert_not_called()
 
@@ -304,17 +301,13 @@ class PublishCacheTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "standard Nix cache key"):
                 publish.key_name(bad_key)
 
-        version = "packages/he/hello/versions/1.star"
         with (
             tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(publish, "registry", return_value=(Path(tmp), {version: (sample_record("1"), sample_metadata())})),
-            mock.patch.object(publish.gate, "resolve", return_value=({"out": FIRST}, "/nix/store/" + "c" * 32 + "-hello.drv", {})),
-            mock.patch.object(publish.gate, "path_info", return_value={FIRST: {}}),
-            mock.patch.object(publish, "uncached", return_value=[FIRST]),
-            mock.patch.dict(__import__("os").environ, {"VUG_CACHE_SIGNING_KEY": "key-a:AAAA=", "VUG_CACHE_PUBLIC_KEY": "key-b:BBBB="}),
+            mock.patch.object(publish, "staged_paths", side_effect=AssertionError("stage read")),
+            mock.patch.dict(os.environ, {"VUG_CACHE_SIGNING_KEY": "key-a:AAAA=", "VUG_CACHE_PUBLIC_KEY": "key-b:BBBB="}),
         ):
             with self.assertRaisesRegex(ValueError, "do not match"):
-                publish.publish({}, Path(tmp))
+                publish.upload(Path(tmp))
 
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -322,14 +315,99 @@ class PublishCacheTest(unittest.TestCase):
 
             def failing_nix(*args, **kwargs):
                 if args[:2] == ("store", "sign"):
-                    seen.append(Path(args[3]))
+                    seen.append(Path(args[args.index("--key-file") + 1]))
                     self.assertTrue(seen[0].is_file())
                     raise subprocess.CalledProcessError(1, "nix store sign")
                 return ""
 
             with mock.patch.object(publish.gate, "nix", side_effect=failing_nix):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    publish.export_cache([FIRST], work / "cache", "cache-1:SECRET=")
+                    publish.sign_cache([FIRST], work / "cache", "cache-1:SECRET=", work)
             self.assertEqual(len(seen), 1)
             self.assertFalse(seen[0].exists())
             self.assertEqual(list(work.iterdir()), [])
+
+    def test_build_stages_unsigned_objects_without_credentials(self):
+        version = "packages/he/hello/versions/1.star"
+        derivation = "/nix/store/" + "c" * 32 + "-hello.drv"
+
+        def copy(command, *args):
+            self.assertEqual(command, "copy")
+            closure = Path(args[1].removeprefix("file://").partition("?")[0])
+            (closure / "nar").mkdir(parents=True)
+            (closure / "nar/abc.nar.zst").write_bytes(b"nar")
+            (closure / FIRST_KEY).write_bytes(info(signatures=()))
+            (closure / SECOND_KEY).write_bytes(info(SECOND, signatures=()))
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(publish, "registry", return_value=(
+                Path(tmp), {version: (sample_record("1"), sample_metadata())})),
+            mock.patch.object(publish.gate, "resolve", return_value=({"out": FIRST}, derivation, {})),
+            mock.patch.object(publish.gate, "path_info", return_value={FIRST: {}, SECOND: {}}),
+            mock.patch.object(publish, "uncached", return_value=[FIRST]),
+            mock.patch.object(publish.gate, "nix", side_effect=copy),
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            stage = Path(tmp) / "stage"
+            self.assertTrue(publish.build({}, Path(tmp), stage))
+            self.assertEqual({file.name for file in stage.rglob("*") if file.is_file()},
+                             {FIRST_KEY, "abc.nar.zst"})
+            self.assertEqual(publish.staged_paths(stage), [FIRST])
+
+    def test_rejects_untrusted_stage_contents(self):
+        def stage_with(root, narinfo=info(signatures=()), key=FIRST_KEY):
+            (root / "nar").mkdir()
+            (root / "nar/abc.nar.zst").write_bytes(b"nar")
+            (root / key).write_bytes(narinfo)
+
+        for name, change, reason in (
+            ("signed", lambda root: stage_with(root, info()), "already signed"),
+            ("renamed", lambda root: stage_with(root, key=SECOND_KEY), "Invalid staged narinfo"),
+            ("escaping", lambda root: stage_with(root, info(signatures=()).replace(
+                b"nar/abc.nar.zst", b"../secret")), "Invalid staged narinfo"),
+            ("empty", lambda root: None, "does not match"),
+            ("extra", lambda root: (stage_with(root), (root / "nar/extra").write_bytes(b"x")),
+             "does not match"),
+            ("symlink", lambda root: (stage_with(root), (root / "nar/abc.nar.zst").unlink(),
+                                      (root / "nar/abc.nar.zst").symlink_to("/etc/hostname")),
+             "Invalid staged file"),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                change(Path(tmp))
+                with self.assertRaisesRegex(ValueError, reason):
+                    publish.staged_paths(Path(tmp))
+
+    @unittest.skipUnless(shutil.which("nix"), "needs nix")
+    def test_nix_verifies_and_signs_a_staged_cache(self):
+        def nix(*args):
+            return subprocess.run(["nix", "--extra-experimental-features", "nix-command", *args],
+                                  capture_output=True, text=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "hello").write_text("hello\n")
+            added = nix("store", "add", str(work / "hello"))
+            if added.returncode:
+                self.skipTest("needs a writable Nix store")
+            path = added.stdout.strip()
+            key = nix("key", "generate-secret", "--key-name", "test-key").stdout
+            stage = work / "stage"
+            publish.export_cache([path], stage, work)
+            paths = publish.staged_paths(stage)
+            self.assertEqual(paths, [path])
+            publish.sign_cache(paths, stage, key, work)
+            signed = publish.staged_info(stage, publish.narinfo_key(path))
+            self.assertTrue(publish.signed_by(signed, "test-key"))
+
+            other = work / "other"
+            publish.export_cache([path], other, work / "again")
+            file = other / publish.narinfo_key(path)
+            wrong = publish.gate.nix("hash", "convert", "--hash-algo", "sha256", "--to", "nix32", "0" * 64)
+            file.write_text("".join(
+                f"NarHash: sha256:{wrong.strip()}\n" if line.startswith("NarHash: ") else line
+                for line in file.read_text().splitlines(keepends=True)
+            ))
+            with self.assertRaises(subprocess.CalledProcessError):
+                publish.sign_cache([path], other, key, work)
+            self.assertFalse(publish.staged_info(other, file.name).get("Sig"))

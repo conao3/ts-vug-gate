@@ -1,6 +1,6 @@
 # Runs the given entry points of the realised outputs inside the Nix build sandbox.
 # The request is JSON data: store paths, the bin/ and libexec/ entry points that
-# scripts/inspect.py enumerated and the nixpkgs revision for the tools.
+# scripts/gate_inspect.py enumerated and the nixpkgs revision for the tools.
 {
   request,
   nixpkgs ? null,

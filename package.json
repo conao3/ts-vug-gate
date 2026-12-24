@@ -20,6 +20,7 @@
     "@cloudflare/workers-types": "^5.20261217.1",
     "@msw/cloudflare": "^0.2.0",
     "@types/node": "^26.6.12",
+    "fast-check": "^5.0.1",
     "msw": "^3.0.12",
     "vite-plus": "^1.11.1",
     "vitest": "^5.1.2",
