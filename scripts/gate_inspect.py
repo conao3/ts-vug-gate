@@ -68,8 +68,32 @@ def tree(sha, objects=OBJECTS):
     return entries
 
 
+def write_blobs(files, objects):
+    """Write each (path, object ID) through one Git process, one blob in memory at a time."""
+    if not files:
+        return
+    args = ["git", "--git-dir", objects, "cat-file", "--batch"]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        for target, oid in files:
+            process.stdin.write(f"{oid}\n".encode("ascii"))
+            process.stdin.flush()
+            # Git reports a missing object in the header and still exits with 0.
+            header = process.stdout.readline().decode("ascii").split()
+            if len(header) != 3 or header[:2] != [oid, "blob"]:
+                raise ValueError(f"Expected a Git blob for {oid}")
+            size = int(header[2])
+            data = process.stdout.read(size + 1)
+            if len(data) != size + 1 or data[-1:] != b"\n":
+                raise ValueError(f"Truncated Git blob {oid}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data[:-1])
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(process.returncode, args)
+
+
 def materialize(entries, destination, objects=OBJECTS):
     destination.mkdir(parents=True, exist_ok=True)
+    files = []
     for path, (mode, oid) in entries.items():
         if not path.startswith(("packages/", "lib/", "recipes/")):
             continue
@@ -77,9 +101,10 @@ def materialize(entries, destination, objects=OBJECTS):
             part.lower() in ("", ".", "..", ".git") for part in path.split("/")
         ):
             raise ValueError("Unsupported Git path or mode")
-        target = destination / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(object_bytes(oid, objects))
+        if not isinstance(oid, str) or not HEX.fullmatch(oid):
+            raise ValueError("Expected a full Git object ID")
+        files.append((destination / path, oid))
+    write_blobs(files, objects)
 
 
 def check_tree(root):

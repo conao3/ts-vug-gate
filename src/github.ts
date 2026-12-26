@@ -94,6 +94,7 @@ function hasNextPageLink(linkHeader: string | null) {
   return linkHeader.split(",").some((part) => /;\s*rel="next"/i.test(part))
 }
 
+const REQUEST_TIMEOUT_MS = 10_000
 const MAX_PERMISSION_LOOKUPS = 10
 const MAX_REVIEW_PAGES = 10
 const MAX_EVENT_PAGES = 10
@@ -110,6 +111,26 @@ export class GitHub {
     method = "GET",
     input?: unknown,
   ): Promise<{ data: unknown; headers: Headers }> {
+    // Unlike AbortSignal.timeout(), this timer does not outlive the request.
+    const controller = new AbortController()
+    const timer = setTimeout(
+      () => controller.abort(new DOMException("The GitHub request timed out", "TimeoutError")),
+      REQUEST_TIMEOUT_MS,
+    )
+    try {
+      return await this.send(path, token, method, input, controller.signal)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async send(
+    path: string,
+    token: string,
+    method: string,
+    input: unknown,
+    signal: AbortSignal,
+  ): Promise<{ data: unknown; headers: Headers }> {
     const response = await fetch(api + path, {
       method,
       redirect: "manual",
@@ -121,7 +142,7 @@ export class GitHub {
         "X-GitHub-Api-Version": "2026-03-10",
       },
       body: input === undefined ? undefined : JSON.stringify(input),
-      signal: AbortSignal.timeout(10_000),
+      signal,
     })
     if (!response.ok) {
       const retryHeader = response.headers.get("retry-after")
@@ -384,7 +405,12 @@ export class GitHub {
       })
       return true
     } catch (error) {
-      if (error instanceof GithubError && [403, 409, 422].includes(error.status)) return false
+      if (
+        error instanceof GithubError &&
+        !error.rateLimited &&
+        [403, 409, 422].includes(error.status)
+      )
+        return false
       throw error
     }
   }

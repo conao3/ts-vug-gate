@@ -76,7 +76,10 @@
           checks.python-tests =
             pkgs.runCommand "vug-gate-python-tests"
               {
-                nativeBuildInputs = [ pkgs.python3 ];
+                nativeBuildInputs = [
+                  pkgs.gitMinimal
+                  pkgs.python3
+                ];
               }
               ''
                 cd ${pythonCheckSrc}

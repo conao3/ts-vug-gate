@@ -201,6 +201,10 @@ function isPermanentClientError(error: unknown): error is GithubError {
   )
 }
 
+function rateLimitDelay(error: GithubError) {
+  return (error.retryAfter ?? 60) * 1_000
+}
+
 function retryReady(entry: Entry, now: number) {
   return entry.retryAt === undefined || entry.retryAt <= now
 }
@@ -339,13 +343,16 @@ export class MergeQueue extends DurableObject<Env> {
   }
 
   private backoffEntry(entry: Entry, stage: string, error: unknown) {
-    const failures = (entry.failures ?? 0) + 1
-    if (failures >= ENTRY_MAX_FAILURES) {
+    // A rate limit says nothing about the entry, so it does not count toward quarantine.
+    const rateLimited = error instanceof GithubError && error.rateLimited
+    const failures = (entry.failures ?? 0) + (rateLimited ? 0 : 1)
+    if (!rateLimited && failures >= ENTRY_MAX_FAILURES) {
       this.quarantine(entry, stage, error)
       return TICK
     }
-    const delay =
-      error instanceof GithubError && error.retryAfter !== undefined
+    const delay = rateLimited
+      ? rateLimitDelay(error)
+      : error instanceof GithubError && error.retryAfter !== undefined
         ? Math.min(ENTRY_RETRY_MAX, error.retryAfter * 1_000)
         : Math.min(ENTRY_RETRY_MAX, ENTRY_RETRY_BASE * 2 ** (failures - 1))
     this.save({
@@ -700,14 +707,13 @@ export class MergeQueue extends DurableObject<Env> {
         })
       } catch (error) {
         if (error instanceof GithubError && error.rateLimited) {
-          const waitMs = (error.retryAfter ?? 60) * 1_000
           this.save({
             ...entry,
             active: {
               ...currentActive,
               attempted: undefined,
               management: undefined,
-              poll: Date.now() + waitMs,
+              poll: Date.now() + rateLimitDelay(error),
             },
             updatedAt: Date.now(),
           })
@@ -973,7 +979,14 @@ export class MergeQueue extends DurableObject<Env> {
       if (!retryReady(entry, now)) continue
       try {
         const snapshot = await this.github.snapshot(entry.target, entry.pr)
-        this.replace(entry.target, entry.pr, snapshot)
+        if (sameSnapshot(entry, snapshot)) {
+          // A past retryAt would keep waking the alarm.
+          if (entry.retryAt !== undefined) {
+            this.save({ ...entry, failures: undefined, retryAt: undefined, updatedAt: Date.now() })
+          }
+        } else {
+          this.replace(entry.target, entry.pr, snapshot)
+        }
         this.ctx.storage.sql.exec(
           "UPDATE queue SET refresh = 0 WHERE repo = ? AND pr = ?",
           refreshRow.repo,
@@ -1230,10 +1243,29 @@ export class MergeQueue extends DurableObject<Env> {
     )
     if (sync?.candidate) {
       const target = this.github.mergeTarget(sync.target)
-      this.save({ ...sync, syncAttempted: sync.candidate.base_sha, updatedAt: Date.now() })
       if (target) {
-        await this.github.updateBranch(target, sync.pr, sync.head)
+        try {
+          await this.github.updateBranch(target, sync.pr, sync.head)
+        } catch (error) {
+          // expected_head_sha makes it safe to repeat an update whose outcome is unknown.
+          if (!isPermanentClientError(error)) return this.backoffEntry(sync, "sync", error)
+          console.log(
+            JSON.stringify({
+              event: "branch_update_failed",
+              repo: sync.target.repo,
+              pr: sync.pr,
+              error: String(error),
+            }),
+          )
+        }
       }
+      this.save({
+        ...sync,
+        syncAttempted: sync.candidate.base_sha,
+        failures: undefined,
+        retryAt: undefined,
+        updatedAt: Date.now(),
+      })
       return TICK
     }
 
@@ -1242,21 +1274,37 @@ export class MergeQueue extends DurableObject<Env> {
       : entries.find((entry) => entry.mergePending && retryReady(entry, now))
     if (pending?.candidate && pending.checkId && pending.verifiedCheckId) {
       const target = this.github.mergeTarget(pending.target)
+      const settled: Entry = {
+        ...pending,
+        mergePending: false,
+        failures: undefined,
+        retryAt: undefined,
+        updatedAt: Date.now(),
+      }
       if (target) {
-        if (
-          pending.outcome === "requires_approval" &&
-          !(await this.github.approved(target, pending.candidate, pending.author))
-        ) {
-          this.save({ ...pending, dirty: true, mergePending: false, updatedAt: Date.now() })
-          return TICK
+        let ready: boolean
+        try {
+          if (
+            pending.outcome === "requires_approval" &&
+            !(await this.github.approved(target, pending.candidate, pending.author))
+          ) {
+            this.save({ ...settled, dirty: true })
+            return TICK
+          }
+          ready = await this.github.readyToMerge(
+            pending.target,
+            target,
+            pending.candidate,
+            pending.checkId,
+            pending.verifiedCheckId,
+          )
+        } catch (error) {
+          if (isPermanentClientError(error)) {
+            this.quarantine(pending, "merge", error)
+            return TICK
+          }
+          return this.backoffEntry(pending, "merge", error)
         }
-        const ready = await this.github.readyToMerge(
-          pending.target,
-          target,
-          pending.candidate,
-          pending.checkId,
-          pending.verifiedCheckId,
-        )
         let merged = false
         if (ready) {
           const record = {
@@ -1283,7 +1331,7 @@ export class MergeQueue extends DurableObject<Env> {
                   error: String(error),
                 }),
               )
-              this.save({ ...pending, mergePending: false, updatedAt: Date.now() })
+              this.save(settled)
               return TICK
             }
           }
@@ -1292,16 +1340,11 @@ export class MergeQueue extends DurableObject<Env> {
           JSON.stringify({ event: "merge", repo: pending.target.repo, pr: pending.pr, merged }),
         )
         if (!merged) {
-          this.save({
-            ...pending,
-            mergePending: false,
-            approvalPoll: Date.now() + APPROVAL_POLL,
-            updatedAt: Date.now(),
-          })
+          this.save({ ...settled, approvalPoll: Date.now() + APPROVAL_POLL })
           return TICK
         }
       }
-      this.save({ ...pending, mergePending: false, updatedAt: Date.now() })
+      this.save(settled)
       return TICK
     }
 

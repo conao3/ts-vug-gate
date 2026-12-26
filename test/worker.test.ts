@@ -8,7 +8,7 @@ import {
 import { setupNetwork } from "@msw/cloudflare"
 import { exportJWK, generateKeyPair, SignJWT } from "jose"
 import { http, HttpResponse } from "msw"
-import { afterAll, beforeAll, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, expect, it } from "vitest"
 import { Buffer } from "node:buffer"
 import * as z from "zod"
 import { dispatchSchema, parseEnv } from "../src/protocol.ts"
@@ -139,12 +139,10 @@ beforeAll(() => {
       job.conclusion = "cancelled"
       return new HttpResponse(null, { status: 202 })
     }),
-    http.get(`${actions}/workflows/merge-policy.yml/runs`, ({ request }) => {
-      const headSha = new URL(request.url).searchParams.get("head_sha")
+    http.get(`${actions}/workflows/merge-policy.yml/runs`, () => {
       return HttpResponse.json({
         workflow_runs: jobs
           .map((job, index) => ({ job, id: index + 1 }))
-          .filter(({ job }) => !headSha || (job.headSha ?? config.MANAGEMENT_SHA) === headSha)
           .map(({ job, id }) => ({ id, display_title: `Merge policy ${job.candidate.id}` })),
       })
     }),
@@ -167,6 +165,24 @@ beforeAll(() => {
 afterAll(() => network.disable())
 
 const stub = () => config.QUEUE.getByName("merge-policy")
+
+// Queues share `jobs`, so a queue must not dispatch from a late alarm once its test moved on.
+const opened: ReturnType<typeof stub>[] = []
+async function closeQueues() {
+  for (const queue of opened.splice(0)) {
+    await runInDurableObject(queue, async (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM queue")
+      await state.storage.deleteAlarm()
+    })
+  }
+}
+async function openQueue(name: string) {
+  await closeQueues()
+  const queue = config.QUEUE.getByName(name)
+  opened.push(queue)
+  return queue
+}
+afterEach(closeQueues)
 
 async function event(
   number?: number,
@@ -371,7 +387,7 @@ it("authenticates intake and results and preserves slots across replay, cancella
 }, 30_000)
 
 it("requeues a synchronized replacement when its predecessor's ambiguous dispatch expires", async () => {
-  const queue = config.QUEUE.getByName("replacement-expiry")
+  const queue = await openQueue("replacement-expiry")
   const pr = 30
   snapshots.set(pr, { author: 110, head: sha("1") })
   await intake(queue, pr)
@@ -397,7 +413,7 @@ it("requeues a synchronized replacement when its predecessor's ambiguous dispatc
 })
 
 it("defers an expired replacement when the author already occupies the waiting slot", async () => {
-  const queue = config.QUEUE.getByName("replacement-expiry-deferred")
+  const queue = await openQueue("replacement-expiry-deferred")
   const pr = 33
   const waiting = 34
   snapshots.set(pr, { author: 113, head: sha("5") })
@@ -428,7 +444,7 @@ it("defers an expired replacement when the author already occupies the waiting s
 })
 
 it("releases the global slot when run listing keeps failing past dispatch expiry", async () => {
-  const queue = config.QUEUE.getByName("run-list-expiry")
+  const queue = await openQueue("run-list-expiry")
   const pr = 31
   const waiting = 32
   snapshots.set(pr, { author: 111, head: sha("3") })
@@ -1531,8 +1547,8 @@ it("passes the four strict-branch-protection gate tests end-to-end", async () =>
   await completeLatestJob("auto_merge")
   expect(await alarmsUntil(async () => mergedPrs.some((row) => row.pr === 26))).toBe(true)
 
-  // A dispatch from an earlier deploy without a saved run id is recovered by searching the
-  // management SHA stored with the dispatch, so the slot does not leak.
+  // A dispatch from an earlier deploy without a saved run id is recovered by the job ID
+  // in its run name, so the slot does not leak.
   strictPulls.set(27, strictPull(27, "c"))
   expect((await event(27, true, 100)).status).toBe(202)
   expect(await alarmsUntil(async () => jobs.at(-1)?.candidate.pr === 27)).toBe(true)
@@ -1950,7 +1966,7 @@ it("enforces path, method, body size, OIDC claim checks, binding validation, and
     }),
   ).not.toThrow()
 
-  const alarmQueue = config.QUEUE.getByName("alarm-failure-log")
+  const alarmQueue = await openQueue("alarm-failure-log")
   snapshots.set(77, { author: 177, head: sha("7") })
   await intake(alarmQueue, 77)
   await alarms(6, alarmQueue)
@@ -1989,22 +2005,23 @@ it("enforces path, method, body size, OIDC claim checks, binding validation, and
   ).toBe(true)
 })
 
+async function signPush(body: string) {
+  const encoder = new TextEncoder()
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(config.GITHUB_WEBHOOK_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  )
+  const signature = Buffer.from(
+    await crypto.subtle.sign("HMAC", key, encoder.encode(body)),
+  ).toString("hex")
+  return `sha256=${signature}`
+}
+
 it("isolates failing PR entries, retries rate-limited dispatches, queues multiple superseded heads, filters non-default pushes, garbage-collects inactive rows, and schedules authors fairly", async () => {
   // 1. Non-default branch push is ignored; default branch push only refreshes active rows
-  const signPush = async (body: string) => {
-    const encoder = new TextEncoder()
-    const key = await crypto.subtle.importKey(
-      "raw",
-      encoder.encode(config.GITHUB_WEBHOOK_SECRET),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    )
-    const signature = Buffer.from(
-      await crypto.subtle.sign("HMAC", key, encoder.encode(body)),
-    ).toString("hex")
-    return `sha256=${signature}`
-  }
   const featurePush = JSON.stringify({
     ref: "refs/heads/feature",
     repository: { id: 99, default_branch: "master" },
@@ -2036,7 +2053,7 @@ it("isolates failing PR entries, retries rate-limited dispatches, queues multipl
     ).status,
   ).toBe(204)
 
-  const pushQueue = config.QUEUE.getByName("push-filter-gc")
+  const pushQueue = await openQueue("push-filter-gc")
   snapshots.set(81, { author: 181, head: sha("1") })
   snapshots.set(82, { author: 182, head: sha("2") })
   await intake(pushQueue, 81)
@@ -2080,7 +2097,7 @@ it("isolates failing PR entries, retries rate-limited dispatches, queues multipl
   expect((await entries(pushQueue)).find((row) => row.pr === 82)?.phase).toBe("waiting")
 
   // 3. Head-of-line blocking immunity: broken PR check (404/422) or 503 does not block another repository's PR
-  const holQueue = config.QUEUE.getByName("hol-isolation")
+  const holQueue = await openQueue("hol-isolation")
   snapshots.set(83, { author: 183, head: sha("3") })
   await intake(holQueue, 83)
   await alarms(2, holQueue)
@@ -2183,7 +2200,7 @@ it("isolates failing PR entries, retries rate-limited dispatches, queues multipl
   }
 
   // Pre-dispatch snapshot 404 quarantines the active entry and promotes the next waiting PR
-  const preDispatchQueue = config.QUEUE.getByName("pre-dispatch-quarantine")
+  const preDispatchQueue = await openQueue("pre-dispatch-quarantine")
   snapshots.set(94, { author: 294, head: sha("4") })
   snapshots.set(95, { author: 295, head: sha("5") })
   await intake(preDispatchQueue, 94)
@@ -2197,7 +2214,7 @@ it("isolates failing PR entries, retries rate-limited dispatches, queues multipl
   expect(jobs.slice(beforePreDispatchJobs).map((job) => job.candidate.pr)).toContain(95)
 
   // 4. Rate-limited workflow dispatch (403 with retry-after) retries instead of permanently failing
-  const rateQueue = config.QUEUE.getByName("rate-limit-retry")
+  const rateQueue = await openQueue("rate-limit-retry")
   snapshots.set(86, { author: 186, head: sha("6") })
   let rateLimitNextDispatch = true
   network.use(
@@ -2222,7 +2239,7 @@ it("isolates failing PR entries, retries rate-limited dispatches, queues multipl
   expect(jobs.at(-1)?.candidate.pr).toBe(86)
 
   // 5. Three rapid head updates without intervening ticks fail all superseded checks
-  const multiHeadQueue = config.QUEUE.getByName("multi-superseded")
+  const multiHeadQueue = await openQueue("multi-superseded")
   const headA = `a${"1".repeat(39)}`
   const headB = `b${"1".repeat(39)}`
   const headC = `c${"1".repeat(39)}`
@@ -2290,7 +2307,7 @@ it("isolates failing PR entries, retries rate-limited dispatches, queues multipl
   )
 
   // 6. Multi-author round-robin fairness (author B gets next slot over author A's second waiting PR)
-  const fairQueue = config.QUEUE.getByName("fair-scheduling")
+  const fairQueue = await openQueue("fair-scheduling")
   const completeOnQueue = async (queue: ReturnType<typeof stub>, decision: Decision) => {
     const runNumber = jobs.length
     const job = jobs[runNumber - 1]

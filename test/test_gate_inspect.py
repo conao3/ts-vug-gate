@@ -247,12 +247,32 @@ class InspectStarlarkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             module = load_inspect(Path(tmp))
             root = module.TEMP / "candidate"
-            with mock.patch.object(module, "object_bytes", return_value=b"recipe"):
-                module.materialize({"recipes/example.nix": ("100644", "blob")}, root)
-                self.assertEqual((root / "recipes/example.nix").read_bytes(), b"recipe")
-                for path, mode in (("recipes/link.nix", "120000"), ("recipes/../escape.nix", "100644")):
-                    with self.assertRaises(ValueError):
-                        module.materialize({path: (mode, "blob")}, root)
+            objects = module.OBJECTS
+
+            def git(*args, data=None):
+                return subprocess.run(["git", "--git-dir", objects, *args], input=data, check=True,
+                                      capture_output=True).stdout.decode().strip()
+
+            subprocess.run(["git", "init", "--quiet", "--bare", objects], check=True)
+            contents = {"recipes/example.nix": b"recipe", "lib/empty.star": b"",
+                        "packages/he/hello/package.star": b"\0binary\n\nblob\n"}
+            blobs = {path: git("hash-object", "-w", "--stdin", data=data)
+                     for path, data in contents.items()}
+            blob = blobs["recipes/example.nix"]
+            module.materialize({path: ("100644", oid) for path, oid in blobs.items()}
+                               | {"README.md": ("100644", "f" * 40)}, root)
+            self.assertEqual({str(path.relative_to(root)): path.read_bytes()
+                              for path in root.rglob("*") if path.is_file()}, contents)
+            for path, mode in (("recipes/link.nix", "120000"), ("recipes/../escape.nix", "100644")):
+                with self.assertRaisesRegex(ValueError, "Unsupported Git path or mode"):
+                    module.materialize({path: (mode, blob)}, root)
+            with self.assertRaisesRegex(ValueError, "Expected a full Git object ID"):
+                module.materialize({"recipes/bad.nix": ("100644", "HEAD")}, root)
+            tree = git("mktree", data=f"100644 blob {blob}\texample.nix\n".encode())
+            for oid in ("f" * 40, tree):
+                with self.assertRaisesRegex(ValueError, "Expected a Git blob"):
+                    module.materialize({"recipes/bad.nix": ("100644", oid)}, root)
+            self.assertFalse((root / "recipes/bad.nix").exists())
 
     def test_complete_deletion_keeps_required_checks_and_reverse_builds(self):
         for dependant in (False, True):
